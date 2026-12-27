@@ -1,0 +1,18 @@
+/// Cleanups and closures: what runs on each way out.
+namespace files
+
+pub struct Handle {}
+@derive(Copy, Show) pub struct OpenError {}
+@derive(Copy, Show) pub struct WriteError {}
+
+fn open(path: str) -> Handle fails { OpenError } { if path.is_empty() { fail OpenError {} } else { Handle {} } }
+fn Handle.write(h: Handle, line: str) fails { WriteError } { if line.is_empty() { fail WriteError {} } }
+fn Handle.close(h: Handle) {}
+fn each_line(text: str, f: str -> () fails E) fails E { for line in text.lines() { f(line)? } }
+
+pub fn save(path: str, text: str) fails { OpenError, WriteError } {
+    let file = open(path)?
+    defer file.close()
+    each_line(text) { line => file.write(line)? }?
+    file.write("end")?
+}

@@ -1,0 +1,190 @@
+/// Random functions, each written together with the ways it can end. The analyser never sees that
+/// answer, so a chart that is well formed but wrong fails here.
+namespace errpath
+
+/// Ways out of a piece of code, as bits: carry on, return, fail with A, fail with B.
+const ON: u64 = 1
+const RET: u64 = 2
+const A: u64 = 4
+const B: u64 = 8
+
+fn has(set: u64, bit: u64) -> bool { set & bit != 0 }
+fn without(set: u64, bit: u64) -> u64 { if has(set, bit) { set - bit } else { set } }
+
+/// Appends a random block to `src` and returns its ways out.
+fn block(mut t: std.Tape, depth: u64, mut src: str) -> u64 {
+    src.push("{\n")
+    let left = t.pick(3) + 1
+    let ends = rest(mut t, depth, left, mut src)
+    src.push("}")
+    ends
+}
+
+/// The last `left` statements of a block.
+fn rest(mut t: std.Tape, depth: u64, left: u64, mut src: str) -> u64 {
+    if left == 0 { return ON }
+    match t.pick(12) {
+        0 => { src.push("defer pure()\n"); rest(mut t, depth, left - 1, mut src) }
+        1 => { src.push("errdefer pure()\n"); rest(mut t, depth, left - 1, mut src) }
+        2 => {
+            // Fails a way out that wasn't failing; one that was keeps its own error.
+            src.push("defer a()?\n")
+            let ends = rest(mut t, depth, left - 1, mut src)
+            if has(ends, ON) || has(ends, RET) { ends | A } else { ends }
+        }
+        _ => {
+            let one = stmt(mut t, depth, mut src)
+            src.push("\n")
+            let more = rest(mut t, depth, left - 1, mut src)
+            // Code after a statement that always leaves can't add an ending.
+            if has(one, ON) { without(one, ON) | more } else { one }
+        }
+    }
+}
+
+fn stmt(mut t: std.Tape, depth: u64, mut src: str) -> u64 {
+    match t.pick(if depth == 0 { 6 } else { 16 }) {
+        0 => { src.push("pure()"); ON }
+        1 => { src.push("a()?"); ON | A }
+        2 => { src.push("ab()?"); ON | A | B }
+        3 => { src.push("let _ = a() ?? 0"); ON }
+        4 => { src.push("fail A {}"); A }
+        5 => { src.push("return"); RET }
+        6 => {
+            src.push("if c ")
+            let yes = block(mut t, depth - 1, mut src)
+            src.push(" else ")
+            yes | block(mut t, depth - 1, mut src)
+        }
+        7 => { src.push("if c "); ON | block(mut t, depth - 1, mut src) }
+        8 => {
+            src.push("match c { true => ")
+            let yes = block(mut t, depth - 1, mut src)
+            src.push("\nfalse => ")
+            let no = block(mut t, depth - 1, mut src)
+            src.push(" }")
+            yes | no
+        }
+        9 => { src.push("for i in 0..n "); ON | block(mut t, depth - 1, mut src) }
+        10 => {
+            // Leaves only by `break`, so what follows is reached only when the body carries on.
+            src.push("while true {\n")
+            let ends = block(mut t, depth - 1, mut src)
+            src.push("\nbreak\n}")
+            ends
+        }
+        11 => {
+            src.push("try ")
+            let body = block(mut t, depth - 1, mut src)
+            src.push(" catch { A { .. } => ")
+            let on_a = block(mut t, depth - 1, mut src)
+            src.push("\nB { .. } => ")
+            let on_b = block(mut t, depth - 1, mut src)
+            src.push(" }")
+            without(without(body, A), B) | (if has(body, A) { on_a } else { 0 }) | (if has(body, B) { on_b } else { 0 })
+        }
+        12 => {
+            src.push("each(n) { x => ")
+            let ends = block(mut t, depth - 1, mut src)
+            src.push(" }?")
+            // `return` leaves only the closure.
+            ON | without(ends, RET)
+        }
+        13 => {
+            src.push("let _ = each(n) { x => ")
+            let ends = block(mut t, depth - 1, mut src)
+            src.push(" } ?? pure()")
+            ON | without(without(without(ends, RET), A), B)
+        }
+        14 => {
+            src.push("let _ = try ")
+            let ends = block(mut t, depth - 1, mut src)
+            // Failing is one more way to carry on.
+            if has(ends, A) || has(ends, B) { without(without(ends, A), B) | ON } else { ends }
+        }
+        _ => {
+            src.push("try ")
+            let body = block(mut t, depth - 1, mut src)
+            src.push(" catch { A { .. } => ")
+            let on_a = block(mut t, depth - 1, mut src)
+            src.push("\n_ => ? }")
+            without(body, A) | (if has(body, A) { on_a } else { 0 })
+        }
+    }
+}
+
+const HEAD: str = "namespace t
+struct A {}
+struct B {}
+fn pure() {}
+fn a() -> u64 fails { A } { fail A {} }
+fn ab() -> u64 fails { A, B } { a()? }
+fn each(n: u64, f: u64 -> () fails E) fails E { f(n)? }
+fn f(c: bool, n: u64) fails { A, B } "
+
+fn chart_of(src: str) -> Graph fails { bsyntax.Rejected, NotFound } {
+    let f = File { path: "t.blood", src: src.clone(), tree: bsyntax.parse(src)? }
+    let ix = Index {}
+    ix.add_file(f)
+    for found in functions(f) {
+        if found.name == "t.f" && analyse(f, ix, found) is .Some(g) { return g }
+    }
+    fail NotFound {}
+}
+
+fn reached(g: Graph) -> Vec<bool> {
+    let seen = Vec.filled(g.states.len(), false)
+    let todo: Vec<u64> = [g.first]
+    while !todo.is_empty() {
+        let at = todo.pop() ?? 0
+        if seen[at] { continue }
+        seen[at] = true
+        for e in g.edges { if e.from == at { todo.push(e.to) } }
+    }
+    seen
+}
+
+test "a chart ends exactly where the function can" (seed: u64, mut t: std.Tape) {
+    for _ in 0..40 {
+        let src = HEAD.clone()
+        let want = block(mut t, 3, mut src)
+        if has(want, ON) { want = without(want, ON) | RET }
+        let g = chart_of(src)?
+        let seen = reached(g)
+        let got: u64 = 0
+        for i in 0..g.states.len() {
+            if seen[i] && g.states[i].kind is .Done { got = got | RET }
+            if seen[i] && g.states[i].kind is .Failed { got = got | (if g.states[i].key == "A" { A } else { B }) }
+        }
+        std.test.assert_eq(src, got, want)
+    }
+}
+
+test "a chart is a sound state machine" (seed: u64, mut t: std.Tape) {
+    for _ in 0..40 {
+        let src = HEAD.clone()
+        let _ = block(mut t, 3, mut src)
+        let g = chart_of(src)?
+        let seen = reached(g)
+        let keys: Set<str> = Set.new()
+        let events: Set<str> = Set.new()
+        for i in 0..g.states.len() {
+            assert keys.insert(g.states[i].key.clone())
+            // Nothing unreachable, and only a final state is a dead end.
+            if !seen[i] { std.test.fail_msg("unreachable ${g.states[i].key} in $src") }
+            let outs = [e.to for e in g.edges if e.from == i].len()
+            let ends = g.states[i].kind is .Done | .Failed
+            if ends != (outs == 0) { std.test.fail_msg("${g.states[i].key} has $outs ways on in $src") }
+        }
+        for e in g.edges { if !events.insert("${e.from} ${e.event}") { std.test.fail_msg("two ${e.event} from one state in $src") } }
+    }
+}
+
+test "code that can't fail doesn't change the chart" (seed: u64, mut t: std.Tape) {
+    for _ in 0..40 {
+        let body = ""
+        let _ = block(mut t, 3, mut body)
+        let padded = body.replace("{\n", "{\nif c { pure() } else { let _ = n }\nfor i in 0..n { pure() }\n")
+        std.test.assert_eq(body, edges_of(chart_of("$HEAD$body")?), edges_of(chart_of("$HEAD$padded")?))
+    }
+}

@@ -1,0 +1,49 @@
+/// An order with four ways to fail, and the same order handling two of them.
+namespace shop
+
+pub struct Cart { total: u64, coupon: str, email: str }
+pub struct Receipt { id: u64 }
+
+@derive(Copy, Show) pub struct PriceError { total: u64 }
+@derive(Copy, Show) pub struct CouponError {}
+@derive(Copy, Show) pub enum PaymentError { Declined, Timeout }
+@derive(Copy, Show) pub struct EmailError {}
+
+fn price(cart: Cart) -> u64 fails { PriceError } {
+    if cart.total == 0 { fail PriceError { total: 0 } }
+    cart.total
+}
+
+fn validate_coupon(cart: Cart) fails { CouponError } {
+    if cart.coupon != "SAVE10" { fail CouponError {} }
+}
+
+fn charge(total: u64) -> u64 fails { PaymentError } {
+    if total > 1000 { fail PaymentError.Declined }
+    total
+}
+
+fn send_confirmation(cart: Cart) fails { EmailError } {
+    if !cart.email.contains("@") { fail EmailError {} }
+}
+
+pub fn place_order(cart: Cart) -> Receipt fails { PriceError, CouponError, PaymentError, EmailError } {
+    let total = price(cart)?
+    if !cart.coupon.is_empty() {
+        validate_coupon(cart)?
+    }
+    let id = charge(total)?
+    send_confirmation(cart)?
+    Receipt { id }
+}
+
+/// The same order, handling two of the errors itself.
+pub fn place_order_softly(cart: Cart) -> Receipt fails { PriceError, PaymentError } {
+    let total = price(cart)?
+    let id = try { charge(total)? } catch {
+        PaymentError.Timeout => charge(total)?
+        PaymentError.Declined => fail PaymentError.Declined
+    }
+    send_confirmation(cart) ?? ()
+    Receipt { id }
+}

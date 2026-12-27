@@ -1,0 +1,459 @@
+/// Follows a function body in evaluation order, building its graph.
+namespace errpath
+
+@derive(Copy)
+struct Cx { file: view File, ix: view Index }
+
+/// Source text on one line, cut to fit under a state's name.
+fn note_of(cx: Cx, id: bsyntax.SurfaceExprId) -> str { short(text_of(cx.file, cx.file.tree.exprs[id.index()].span)) }
+
+fn short(text: str) -> str {
+    let one = std.text.join(std.text.split_whitespace(text), " ")
+    if one.len() <= 60 { one } else { "${one[0..one.floor_char_boundary(57)]}..." }
+}
+
+fn is_name(s: str) -> bool {
+    for b in std.bytes.of_str(s) {
+        if !(std.text.is_ascii_alpha(b) || std.text.is_ascii_digit(b) || b == '_' || b == '.') { return false }
+    }
+    !s.is_empty()
+}
+
+fn text(cx: Cx, id: bsyntax.SurfaceExprId) -> str { text_of(cx.file, cx.file.tree.exprs[id.index()].span) }
+
+/// The rest of a block after `defer action`.
+fn walk_defer(cx: Cx, mut g: Graph, action: bsyntax.SurfaceExprId, body: bsyntax.SurfaceExprId, on_fail: bool, move ins: Vec<Out>) -> Vec<Out> {
+    let depth = g.cleanups.len()
+    g.cleanups.push(Cleanup { id: g.next_id, action, on_fail, tries: g.tries.len() })
+    g.next_id += 1
+    let at = walk(cx, mut g, body, move ins)
+    let outs = unwind(cx, mut g, move at, depth, false, "next")
+    g.cleanups.truncate(depth)
+    outs
+}
+
+/// A call's arguments. With `sink`, its closures' failures go to `dropped`: the call is under
+/// `??` or `try`, which take them.
+fn walk_call(cx: Cx, mut g: Graph, id: bsyntax.SurfaceExprId, sink: bool, mut dropped: Vec<Out>, move ins: Vec<Out>) -> Vec<Out> {
+    let at = move ins
+    let args: Vec<bsyntax.SurfaceArg> = []
+    let label = ""
+    match cx.file.tree.exprs[id.index()].kind {
+        .Call { callee, args: given, .. } => { at = walk(cx, mut g, callee, move at); args = given.clone(); label = last_part(base_of(text(cx, callee))) }
+        .DotCall { recv, member, args: given, .. } => { at = walk(cx, mut g, recv, move at); args = given.clone(); label = member.clone() }
+        // `try { .. }` with no catch: the whole block's failures become the value.
+        .Block { .. } if sink => {
+            let frame = catch_all(g, id)
+            g.tries.push(move frame)
+            at = walk(cx, mut g, id, move at)
+            dropped = joined(move dropped, taken_hits(mut g))
+            return at
+        }
+        _ => return walk(cx, mut g, id, move at)
+    }
+    for a in args {
+        if !(cx.file.tree.exprs[a.value.index()].kind is .Closure { .. }) { at = walk(cx, mut g, a.value, move at); continue }
+        if sink { let frame = catch_all(g, a.value); g.tries.push(move frame) }
+        at = walk_closure(cx, mut g, label, a.value, move at)
+        if sink { dropped = joined(move dropped, taken_hits(mut g)) }
+    }
+    at
+}
+
+/// A closure is a loop: the function it is passed to decides how often it runs, if at all.
+fn walk_closure(cx: Cx, mut g: Graph, label: str, id: bsyntax.SurfaceExprId, move ins: Vec<Out>) -> Vec<Out> {
+    let .Closure { params, body, .. } = cx.file.tree.exprs[id.index()].kind else { return ins }
+    if ins.is_empty() { return ins }
+    let states = g.states.len()
+    let edges = g.edges.len()
+    let notable = g.notable
+    let locals = g.locals.len()
+    for p in params {
+        let ty = if p.ty is .Some(t) { Ty { text: text_of(cx.file, cx.file.tree.types[t.index()].span), ns: g.ns.clone() } } else { no_type() }
+        bind(mut g, p.name, move ty)
+    }
+    let head = g.add(.Loop, "$label closure", note_of(cx, body), ins)
+    g.closures.push(ClosureFrame { returns: [], count: 0, cleanups: g.cleanups.len() })
+    let back = walk(cx, mut g, body, after(head, "runs"))
+    g.connect(back, head)
+    let ClosureFrame { returns, count, .. } = g.closures.pop() ?? ClosureFrame { returns: [], count: 0, cleanups: 0 }
+    g.connect(returns, head)
+    g.locals.truncate(locals)
+    // Its own returns don't change how the function leaves.
+    g.notable -= count
+    if g.notable == notable {
+        g.rewind(states, edges)
+        return ins
+    }
+    after(head, "done")
+}
+
+/// The error types `fail value` may raise, as the function's own row names them.
+fn failed_types(cx: Cx, g: Graph, value: bsyntax.SurfaceExprId) -> Vec<str> {
+    let head = match cx.file.tree.exprs[value.index()].kind {
+        .Construct { head, .. } => head
+        .Call { callee, .. } => callee
+        _ => value
+    }
+    let name = text(cx, head)
+    if name.starts_with(".") {
+        // `.Missing`: the declared error that has such a variant.
+        let owners = [r.clone() for r in g.row if cx.ix.variants.contains("$r$name")]
+        if owners.len() == 1 { return owners }
+    } else {
+        // A caught `e`, or a function that builds the error.
+        let ty = type_of(cx, g, value)
+        if !ty.text.is_empty() {
+            let all = [last_part(base_of(t)) for t in ty.text.split(" | ")]
+            // Earlier arms may have covered every variant of an error, which leaves only what the
+            // function declares.
+            let declared = [t.clone() for t in all if g.row.contains(t)]
+            return if g.tries.is_empty() && !declared.is_empty() { declared } else { all }
+        }
+        if g.row.contains(last_part(name)) { return [last_part(name)] }
+        if g.row.contains(parent_part(name)) { return [parent_part(name)] }
+    }
+    if g.row.len() == 1 { return g.row.clone() }
+    if name.contains(".") && is_name(name) && !name.starts_with(".") { [last_part(name)] } else { [UNKNOWN] }
+}
+
+fn joined(move a: Vec<Out>, move b: Vec<Out>) -> Vec<Out> {
+    for o in move b { a.push(move o) }
+    a
+}
+
+fn walk_all(cx: Cx, mut g: Graph, ids: Vec<bsyntax.SurfaceExprId>, move ins: Vec<Out>) -> Vec<Out> {
+    let at = move ins
+    for id in ids { at = walk(cx, mut g, id, move at) }
+    at
+}
+
+fn walk_opt(cx: Cx, mut g: Graph, id: Option<bsyntax.SurfaceExprId>, move ins: Vec<Out>) -> Vec<Out> {
+    if id is .Some(e) { walk(cx, mut g, e, move ins) } else { ins }
+}
+
+struct Way { event: str, pat: Option<bsyntax.SurfacePatId> = .None, body: Option<bsyntax.SurfaceExprId> }
+
+/// A branch, kept only when one of its ways can fail or leave.
+fn walk_ways(cx: Cx, mut g: Graph, key: str, note: str, ways: Vec<Way>, move ins: Vec<Out>) -> Vec<Out> {
+    let states = g.states.len()
+    let edges = g.edges.len()
+    let notable = g.notable
+    let jumps = g.jumps
+    let here = g.add(.Branch, key, note, ins)
+    let outs: Vec<Out> = []
+    let locals = g.locals.len()
+    for w in ways {
+        if w.pat is .Some(p) { bind_pat(cx, mut g, p) }
+        outs = joined(move outs, walk_opt(cx, mut g, w.body, after(here, w.event)))
+        g.locals.truncate(locals)
+    }
+    if g.notable == notable && g.jumps == jumps {
+        g.rewind(states, edges)
+        return ins
+    }
+    outs
+}
+
+/// A loop, kept only when its body can fail or return. `exit` is the event that ends it.
+fn walk_loop(cx: Cx, mut g: Graph, key: str, note: str, cond: Option<bsyntax.SurfaceExprId>, body: bsyntax.SurfaceExprId, exit: Option<str>, move ins: Vec<Out>) -> Vec<Out> {
+    let states = g.states.len()
+    let edges = g.edges.len()
+    let notable = g.notable
+    let jumps = g.jumps
+    let head = g.add(.Loop, key, note, ins)
+    g.loops.push(LoopFrame { head, breaks: [], cleanups: g.cleanups.len() })
+    let start = walk_opt(cx, mut g, cond, after(head, "next"))
+    let back = walk(cx, mut g, body, move start)
+    g.connect(back, head)
+    let LoopFrame { breaks: outs, .. } = g.loops.pop() ?? LoopFrame { head, breaks: [], cleanups: 0 }
+    g.jumps = jumps
+    if g.notable == notable {
+        g.rewind(states, edges)
+        return ins
+    }
+    if exit is .Some(event) { outs.push(Out { from: head, event: event.clone() }) }
+    outs
+}
+
+/// Walks one expression. The result is the paths that carry on after it: none if it always leaves.
+fn walk(cx: Cx, mut g: Graph, id: bsyntax.SurfaceExprId, move ins: Vec<Out>) -> Vec<Out> {
+    if ins.is_empty() { return ins }
+    match cx.file.tree.exprs[id.index()].kind {
+        .Propagate { operand } => walk_propagate(cx, mut g, operand, move ins)
+        .Fail { value } => {
+            let at = walk(cx, mut g, value, move ins)
+            if at.is_empty() { return at }
+            let errors = failed_types(cx, g, value)
+            let here = g.add(.Step, "fail", note_of(cx, value), at)
+            g.notable += 1
+            for e in errors { raise(cx, mut g, here, e, e) }
+            []
+        }
+        .Default { operand, fallback } => walk_default(cx, mut g, operand, fallback, move ins)
+        .Return { value } => {
+            let at = walk_opt(cx, mut g, value, move ins)
+            if g.closures.is_empty() { leave(cx, mut g, "Success", move at); return [] }
+            let top = g.closures.len() - 1
+            let depth = g.closures[top].cleanups
+            g.closures[top].count += 1
+            g.notable += 1
+            let outs = unwind(cx, mut g, move at, depth, false, "closure return")
+            for o in move outs { g.closures[top].returns.push(move o) }
+            []
+        }
+        .Assert { cond } => {
+            let at = walk(cx, mut g, cond, move ins)
+            if at.is_empty() { return at }
+            let here = g.add(.Step, "assert", note_of(cx, cond), at)
+            g.finish(.Failed, "trap", after(here, "false"))
+            after(here, "true")
+        }
+        .If { cond, then_branch, else_branch } => {
+            let at = walk(cx, mut g, cond, move ins)
+            let locals = g.locals.len()
+            let outs = walk_ways(cx, mut g, "if", note_of(cx, cond), [Way { event: "yes", body: .Some(then_branch) }, Way { event: "no", body: else_branch }], move at)
+            g.locals.truncate(locals)
+            outs
+        }
+        .Match { scrutinee, arms } => {
+            let at = walk(cx, mut g, scrutinee, move ins)
+            let ways: Vec<Way> = []
+            for a in arms {
+                let guard = if a.guard is .Some(c) { " if ${note_of(cx, c)}" } else { "" }
+                ways.push(Way { event: "${pat_text(cx, a.pat)}$guard", pat: .Some(a.pat), body: .Some(a.body) })
+            }
+            walk_ways(cx, mut g, "match", note_of(cx, scrutinee), ways, move at)
+        }
+        .LetPat { pat, value, otherwise, body, .. } => {
+            let at = walk(cx, mut g, value, move ins)
+            if otherwise is .Some(_) {
+                at = walk_ways(cx, mut g, "let", "${pat_text(cx, pat)} = ${note_of(cx, value)}", [Way { event: "matches", body: .None }, Way { event: "else", body: otherwise }], move at)
+            }
+            let locals = g.locals.len()
+            bind_pat(cx, mut g, pat)
+            let outs = walk(cx, mut g, body, move at)
+            g.locals.truncate(locals)
+            outs
+        }
+        .Try { body, arms, pass_on } => walk_try(cx, mut g, body, arms, pass_on, move ins)
+        .Race { arms, .. } => {
+            let ways: Vec<Way> = []
+            for i in 0..arms.len() { ways.push(Way { event: "${i + 1} first", body: .Some(arms[i]) }) }
+            walk_ways(cx, mut g, "race", "", ways, move ins)
+        }
+        .For { pat, start, end, body, otherwise, .. } => {
+            let at = walk(cx, mut g, start, move ins)
+            at = walk_opt(cx, mut g, end, move at)
+            let to = if end is .Some(e) { "..${note_of(cx, e)}" } else { "" }
+            let note = "${pat_text(cx, pat)} in ${note_of(cx, start)}$to"
+            let locals = g.locals.len()
+            let item = item_type(type_of(cx, g, start))
+            if cx.file.tree.pats[pat.index()].kind is .Name { path } { bind(mut g, path, move item) } else { bind_pat(cx, mut g, pat) }
+            let outs = walk_loop(cx, mut g, "for", note, .None, body, .Some("done"), move at)
+            g.locals.truncate(locals)
+            walk_opt(cx, mut g, otherwise, move outs)
+        }
+        .Comprehension { item, pat, source, end, filter, .. } => {
+            let at = walk(cx, mut g, source, move ins)
+            at = walk_opt(cx, mut g, end, move at)
+            walk_loop(cx, mut g, "for", "${pat_text(cx, pat)} in ${note_of(cx, source)}", filter, item, .Some("done"), move at)
+        }
+        .While { cond, body } => {
+            let forever = note_of(cx, cond) == "true"
+            walk_loop(cx, mut g, "while", note_of(cx, cond), .Some(cond), body, if forever { .None } else { .Some("done") }, move ins)
+        }
+        .TailLoop { init, body } => {
+            let at = move ins
+            for i in init { at = walk(cx, mut g, i.value, move at) }
+            walk_loop(cx, mut g, "loop", "", .None, body, .None, move at)
+        }
+        .Recur { args } => {
+            let at = walk_all(cx, mut g, args, move ins)
+            g.jumps += 1
+            if !g.loops.is_empty() {
+                let head = g.loops[g.loops.len() - 1].head
+                let depth = g.loops[g.loops.len() - 1].cleanups
+                let outs = unwind(cx, mut g, move at, depth, false, "continue")
+                g.connect(outs, head)
+            }
+            []
+        }
+        .Break { value } => {
+            let at = walk_opt(cx, mut g, value, move ins)
+            g.jumps += 1
+            if !g.loops.is_empty() {
+                let top = g.loops.len() - 1
+                let depth = g.loops[top].cleanups
+                let outs = unwind(cx, mut g, move at, depth, false, "break")
+                for o in move outs { g.loops[top].breaks.push(move o) }
+            }
+            []
+        }
+        .Let { name, ty, value, body } => {
+            let at = walk(cx, mut g, value, move ins)
+            let locals = g.locals.len()
+            let known = if ty is .Some(t) { Ty { text: text_of(cx.file, cx.file.tree.types[t.index()].span), ns: g.ns.clone() } } else { type_of(cx, g, value) }
+            bind(mut g, name, move known)
+            let outs = walk(cx, mut g, body, move at)
+            g.locals.truncate(locals)
+            outs
+        }
+        .Block { stmts, tail } => {
+            let at = walk_all(cx, mut g, stmts, move ins)
+            walk_opt(cx, mut g, tail, move at)
+        }
+        .Call { .. } | .DotCall { .. } => {
+            let none: Vec<Out> = []
+            walk_call(cx, mut g, id, false, mut none, move ins)
+        }
+        .TryResult { operand } => {
+            // The failure is kept as a value, so both ways carry on.
+            let kept: Vec<Out> = []
+            let at = walk_call(cx, mut g, operand, true, mut kept, move ins)
+            joined(move at, move kept)
+        }
+        .Construct { fields, update, .. } => {
+            let at = move ins
+            for f in fields { at = walk(cx, mut g, f.value, move at) }
+            walk_opt(cx, mut g, update, move at)
+        }
+        .Format { parts, .. } | .TaggedFormat { parts, .. } => {
+            let at = move ins
+            for p in parts { if p is .Hole { expr } { at = walk(cx, mut g, expr, move at) } }
+            at
+        }
+        .Binary { lhs, rhs, .. } => {
+            let at = walk(cx, mut g, lhs, move ins)
+            walk(cx, mut g, rhs, move at)
+        }
+        .Assign { place, value } => {
+            let at = walk(cx, mut g, value, move ins)
+            walk(cx, mut g, place, move at)
+        }
+        .Index { base, index } => {
+            let at = walk(cx, mut g, base, move ins)
+            walk(cx, mut g, index, move at)
+        }
+        .ByteSlice { base, lo, hi } => {
+            let at = walk(cx, mut g, base, move ins)
+            at = walk_opt(cx, mut g, lo, move at)
+            walk_opt(cx, mut g, hi, move at)
+        }
+        .WithTimeout { duration, body } => {
+            let at = walk(cx, mut g, duration, move ins)
+            walk(cx, mut g, body, move at)
+        }
+        .Unary { operand, .. } => walk(cx, mut g, operand, move ins)
+        .Field { base, .. } | .Applied { base, .. } => walk(cx, mut g, base, move ins)
+        .Is { value, pat } => {
+            let at = walk(cx, mut g, value, move ins)
+            bind_pat(cx, mut g, pat)
+            at
+        }
+        .Repeat { value, .. } | .Move { value } => walk(cx, mut g, value, move ins)
+        .Closure { .. } => walk_closure(cx, mut g, "a", id, move ins)
+        .Provide { items, body } => {
+            let at = move ins
+            for i in items { at = walk(cx, mut g, i.value, move at) }
+            walk(cx, mut g, body, move at)
+        }
+        .Scope { body, .. } | .Fork { body } => walk(cx, mut g, body, move ins)
+        .Defer { action, body } => walk_defer(cx, mut g, action, body, false, move ins)
+        .Errdefer { action, body } => walk_defer(cx, mut g, action, body, true, move ins)
+        .List { items } | .Tuple { items } => walk_all(cx, mut g, items, move ins)
+        .All { arms } => walk_all(cx, mut g, arms, move ins)
+        .Lit { .. } | .Path { .. } | .Pinned { .. } | .ImplicitVariant { .. } | .Hole { .. } | .Quote { .. } | .Splice { .. }
+        | .SpliceList { .. } | .QuoteRecord { .. } | .SpliceField { .. } | .QuoteMatch { .. } => ins
+    }
+}
+
+fn has_closure(cx: Cx, id: bsyntax.SurfaceExprId) -> bool {
+    match cx.file.tree.exprs[id.index()].kind {
+        .Call { args, .. } | .DotCall { args, .. } => {
+            for a in args { if cx.file.tree.exprs[a.value.index()].kind is .Closure { .. } { return true } }
+            false
+        }
+        _ => false
+    }
+}
+
+fn walk_propagate(cx: Cx, mut g: Graph, operand: bsyntax.SurfaceExprId, move ins: Vec<Out>) -> Vec<Out> {
+    let at = walk(cx, mut g, operand, move ins)
+    if at.is_empty() { return at }
+    let c = operand_of(cx, g, operand, true)
+    // The failures are the closure's: already drawn, or there are none.
+    if c.out is .Forwards && has_closure(cx, operand) { return at }
+    let here = g.add(.Step, c.label, note_of(cx, operand), at)
+    g.notable += 1
+    let row: Vec<str> = [UNKNOWN]
+    // `?` on None returns None, which no `catch` sees.
+    let empty = c.out is .Empty || (c.out is .Unknown && g.row.is_empty() && g.tries.is_empty() && wrapped(g.ret) is .Empty)
+    if empty { leave(cx, mut g, "None", after(here, "none")); return after(here, "ok") }
+    if c.out is .Errors { row: errors } { row = errors.clone() }
+    for e in row { raise(cx, mut g, here, e, e) }
+    after(here, "ok")
+}
+
+fn walk_default(cx: Cx, mut g: Graph, operand: bsyntax.SurfaceExprId, fallback: bsyntax.SurfaceExprId, move ins: Vec<Out>) -> Vec<Out> {
+    let hits: Vec<Out> = []
+    let at = walk_call(cx, mut g, operand, true, mut hits, move ins)
+    let c = operand_of(cx, g, operand, false)
+    let note = "${note_of(cx, operand)} ?? ${note_of(cx, fallback)}"
+    let events: Vec<str> = []
+    if c.out is .Errors { row } { events = row.clone() }
+    // Its signature isn't known, so it may drop an error; a plain value would be an Option.
+    if c.out is .Unknown && callee_of(cx, g, operand, false).is_some() { events = ["none or error"] }
+    let outs: Vec<Out> = []
+    if hits.len() > 0 {
+        let here = g.add(.Handled, "${c.label} ??", note, hits)
+        outs = walk(cx, mut g, fallback, after(here, "handled"))
+    }
+    if at.is_empty() { return outs }
+    if events.is_empty() {
+        if c.out is .Forwards { return joined(move outs, move at) }
+        return joined(move outs, walk_ways(cx, mut g, "??", note_of(cx, operand), [Way { event: "value", body: .None }, Way { event: "none", body: .Some(fallback) }], move at))
+    }
+    let here = g.add(.Handled, c.label, note, at)
+    g.notable += 1
+    let failed: Vec<Out> = [Out { from: here, event: e.clone() } for e in events]
+    outs = joined(move outs, after(here, "ok"))
+    joined(move outs, walk(cx, mut g, fallback, move failed))
+}
+
+fn walk_try(cx: Cx, mut g: Graph, body: bsyntax.SurfaceExprId, arms: Vec<bsyntax.SurfaceArm>, pass_on: bool, move ins: Vec<Out>) -> Vec<Out> {
+    let catches: Vec<Catch> = []
+    for a in arms {
+        catches.push(Catch { label: catch_label(cx, a.pat), names: pat_names(cx, a.pat), guarded: a.guard.is_some() || is_picky(cx, a.pat), body: a.body, pat: .Some(a.pat), errors: [], hits: [] })
+    }
+    g.tries.push(TryFrame { catches: move catches, pass_on, cleanups: g.cleanups.len() })
+    let outs = walk(cx, mut g, body, move ins)
+    let TryFrame { catches: caught, .. } = g.tries.pop() ?? TryFrame { catches: [], pass_on: false, cleanups: 0 }
+    for c in caught {
+        if c.hits.is_empty() { continue }
+        let here = g.add(.Handled, "catch ${c.label}", note_of(cx, c.body), c.hits)
+        let locals = g.locals.len()
+        if c.pat is .Some(p) {
+            // `e => ..` holds whatever reached this arm.
+            if cx.file.tree.pats[p.index()].kind is .Name { path } && c.names.is_empty() && !c.errors.contains(UNKNOWN) {
+                bind(mut g, path, Ty { text: std.text.join(c.errors, " | "), ns: g.ns.clone() })
+            } else { bind_pat(cx, mut g, p) }
+        }
+        outs = joined(move outs, walk(cx, mut g, c.body, after(here, "handled")))
+        g.locals.truncate(locals)
+    }
+    outs
+}
+
+/// The error paths of one function; None for a signature with no body.
+pub fn analyse(file: File, ix: Index, found: Found) -> Option<Graph> {
+    let .Fn { body, fails_row, params, ret, .. } = found.item.kind else { return .None }
+    let g = Graph { name: found.name.clone(), ns: found.ns.clone(), row: row_of(file, fails_row), forwards: forwards(file, fails_row), ret: ret_of(file, ret) }
+    for p in params { bind(mut g, p.name, Ty { text: text_of(file, file.tree.types[p.ty.index()].span), ns: found.ns.clone() }) }
+    let line: u64 = 1
+    for b in std.bytes.of_str(file.src[0..found.item.head.to_u64()]) { if b == '\n' { line += 1 } }
+    g.at = "${file.path}:$line"
+    let outs = walk(Cx { file, ix }, mut g, body, [Out { from: START, event: "" }])
+    leave(Cx { file, ix }, mut g, "Success", move outs)
+    .Some(g)
+}

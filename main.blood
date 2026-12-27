@@ -1,0 +1,134 @@
+/// `errpath PATH [FUNCTION] [--html]`: the error paths of Blood functions, as Autovisualizer charts.
+namespace errpath
+
+const USAGE: str = "usage: errpath PATH                    list the functions that can fail or handle an error
+       errpath PATH FUNCTION           its statechart, as XState MachineJSON
+       errpath PATH [FUNCTION] --html  a page of charts, drawn by Autovisualizer
+PATH is a .blood file or a folder.
+"
+
+const EMBED: str = "https://cdn.jsdelivr.net/npm/autovisualizer@0.10.0/public/embed/embed.js"
+
+/// The source files at `path`, a file or a folder. Tests and manifests in a folder are left out.
+fn blood_files(path: str, mut out: Vec<str>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if !(std.sys.Fs.stat(path)?.kind is .Dir) { out.push(path.clone()); return }
+    for entry in std.sys.Fs.list(path)? {
+        let name = entry.name
+        if name.starts_with(".") { continue }
+        let source = name.ends_with(".blood") && !name.ends_with("tests.blood") && name != "package.blood" && name != "workspace.blood"
+        if entry.kind is .Dir || source { blood_files(std.path.join(path, name), mut out)? }
+    }
+}
+
+/// The outermost workspace around `path`, else the nearest package.
+fn project_root(path: str) -> Option<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let dir = std.sys.Fs.resolve(path)?
+    if !(std.sys.Fs.stat(dir)?.kind is .Dir) { dir = std.path.parent(dir) ?? return .None }
+    let workspace: Option<str> = .None
+    let package: Option<str> = .None
+    while true {
+        if std.sys.Fs.exists(std.path.join(dir, "workspace.blood"))? { workspace = .Some(dir.clone()) }
+        if package.is_none() && std.sys.Fs.exists(std.path.join(dir, "package.blood"))? { package = .Some(dir.clone()) }
+        let up = std.path.parent(dir) ?? break
+        if up == dir { break }
+        dir = up
+    }
+    if workspace.is_some() { workspace } else { package }
+}
+
+/// None when `path` can't be read or parsed.
+fn load(path: str) -> Option<File> needs { std.sys.Fs } {
+    (try {
+        let src = std.sys.Fs.read_text(path)?
+        let tree = bsyntax.parse(src)?
+        File { path: path.clone(), src, tree }
+    }).ok()
+}
+
+fn escape_html(s: str) -> str { s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;") }
+
+pub fn page(graphs: Vec<Graph>) -> str {
+    let out = "<!doctype html>
+<html lang=\"en\">
+<meta charset=\"utf-8\">
+<meta name=\"viewport\" content=\"width=device-width\">
+<title>Error paths</title>
+<style>
+  :root { color-scheme: light dark }
+  body { font: 16px/1.5 system-ui; max-width: 72rem; margin: 2rem auto; padding: 0 1rem }
+  h2 { margin: 3rem 0 0; font-size: 1.1rem; overflow-wrap: anywhere }
+  p { margin: 0 0 .75rem; opacity: .7 }
+</style>
+<script type=\"module\" src=\"$EMBED\"></script>
+<h1>Error paths</h1>
+"
+    for g in graphs {
+        out.push("<h2>${escape_html(g.name)}</h2>\n<p>${escape_html(g.at)}</p>\n<auto-visualizer><script type=\"application/json\">\n${g.to_json()}</script></auto-visualizer>\n")
+    }
+    out
+}
+
+fn run(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } fails { std.sys.IoError } {
+    let html = args.contains("--html")
+    let words = [a.clone() for a in args if !a.starts_with("--")]
+    if words.is_empty() || words.len() > 2 || args.len() != words.len() + (if html { 1 } else { 0 }) {
+        std.sys.Stdio.eprintln(USAGE)
+        return 2
+    }
+    let ix = Index {}
+    let skill = std.path.join(std.sys.Env.var("HOME") ?? "", ".blood/default/share/skill")
+    for name in ["pkg.sig", "std.sig"] {
+        let sig = std.path.join(skill, name)
+        try { ix.add_sigs(std.sys.Fs.read_text(sig)?) } catch {
+            _ => std.sys.Stdio.eprintln("errpath: can't read $sig, so errors from Blood's own libraries have no names")
+        }
+    }
+    let paths: Vec<str> = []
+    blood_files(words[0], mut paths)?
+    paths.sort()
+
+    // Calls reach outside PATH, so the rest of the project is read for its signatures, where it can be.
+    let around: Vec<str> = []
+    if project_root(words[0])? is .Some(root) { blood_files(root, mut around) ?? () }
+    for path in around { if load(path) is .Some(f) { ix.add_file(f) } }
+
+    let files: Vec<File> = []
+    let status: u8 = 0
+    for path in paths {
+        let .Some(f) = load(path) else { std.sys.Stdio.eprintln("errpath: can't read or parse $path, skipped"); status = 1; continue }
+        ix.add_file(f)
+        files.push(move f)
+    }
+
+    let graphs: Vec<Graph> = []
+    for f in files {
+        for found in functions(f) {
+            if words.len() == 2 && found.name != words[1] && !found.name.ends_with(".${words[1]}") { continue }
+            if analyse(f, ix, found) is .Some(g) {
+                if words.len() == 1 && g.count(.Failed) + g.count(.Handled) == 0 { continue }
+                graphs.push(g.clone())
+            }
+        }
+    }
+    if words.len() == 2 && graphs.is_empty() { std.sys.Stdio.eprintln("errpath: no function ${words[1]} in ${words[0]}"); return 1 }
+    if html { std.sys.Stdio.write_out(page(graphs))?; return status }
+    if words.len() == 1 {
+        for g in graphs { std.sys.Stdio.write_out("${g.name}  ${g.count(.Failed)} errors out, ${g.count(.Handled)} handled  ${g.at}\n")? }
+        return status
+    }
+    if graphs.len() > 1 {
+        std.sys.Stdio.eprintln("errpath: ${words[1]} names several functions; use a full name:")
+        for g in graphs { std.sys.Stdio.eprintln("  ${g.name}  ${g.at}") }
+        return 1
+    }
+    std.sys.Stdio.write_out(graphs[0].to_json())?
+    status
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        try { run(std.os.args())? } catch {
+            std.sys.IoError { path, kind } => { std.sys.Stdio.eprintln("errpath: ${std.text.show(path)}: ${std.text.show(kind)}"); 1 }
+        }
+    }
+}

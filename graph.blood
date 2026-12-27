@@ -1,0 +1,146 @@
+/// A function's error paths as a statechart: one state per call that can fail, one per branch that
+/// matters, and a final state per way out.
+namespace errpath
+
+@derive(Eq, Copy)
+pub enum Kind { Step, Branch, Loop, Handled, Cleanup, Failed, Done }
+
+pub struct State { pub key: str, pub kind: Kind, pub note: str }
+pub struct Edge { pub from: u64, pub event: str, pub to: u64 }
+/// An edge whose target isn't known yet.
+pub struct Out { from: u64, event: str }
+
+/// A catch arm: `names` are the errors it takes (`E.V` for one variant of `E`), empty for any.
+/// `guarded`: it may still let them by.
+struct Catch { label: str, names: Vec<str>, guarded: bool, body: bsyntax.SurfaceExprId, pat: Option<bsyntax.SurfacePatId>, errors: Vec<str>, hits: Vec<Out> }
+/// `cleanups` in each frame is how many were pending outside it: leaving to it runs the rest.
+struct TryFrame { catches: Vec<Catch>, pass_on: bool, cleanups: u64 }
+struct LoopFrame { head: u64, breaks: Vec<Out>, cleanups: u64 }
+/// The closure being walked: `return` leaves it, not the function.
+struct ClosureFrame { returns: Vec<Out>, count: u64, cleanups: u64 }
+/// A pending `defer` or `errdefer`, and how many tries were open where it was written.
+@derive(Copy)
+struct Cleanup { id: u64, action: bsyntax.SurfaceExprId, on_fail: bool, tries: u64 }
+/// A cleanup already drawn for one way out, so other paths to that way out can share it.
+struct Drawn { id: u64, dest: str, state: u64 }
+
+pub struct Graph {
+    pub name: str
+    pub at: str = ""
+    pub states: Vec<State> = []
+    pub edges: Vec<Edge> = []
+    pub first: u64 = 0
+    ns: str
+    /// The function's own `fails` row.
+    row: Vec<str> = []
+    /// Whether that row passes on a closure's failures.
+    forwards: bool = false
+    /// Its result, as written.
+    ret: str = ""
+    /// Local names and their types, innermost last; an empty type is unknown.
+    locals: Vec<(str, Ty)> = []
+    cleanups: Vec<Cleanup> = []
+    drawn: Vec<Drawn> = []
+    next_id: u64 = 0
+    loops: Vec<LoopFrame> = []
+    tries: Vec<TryFrame> = []
+    closures: Vec<ClosureFrame> = []
+    /// Fallible steps and exits so far, then `break`s and `continue`s. A branch or loop that adds
+    /// neither can't change how the function fails, so it is dropped.
+    notable: u64 = 0
+    jumps: u64 = 0
+}
+
+/// `Out.from` of the function's entry.
+const START: u64 = std.u64.MAX
+
+fn after(from: u64, event: str) -> Vec<Out> { [Out { from, event: event.clone() }] }
+
+fn Graph.connect(mut g: Graph, outs: Vec<Out>, to: u64) {
+    for o in outs {
+        if o.from == START { g.first = to; continue }
+        let event = o.event.clone()
+        let n: u64 = 2
+        // One event can't lead to two places in a statechart.
+        while g.taken(o.from, event, to) { event = "${o.event} $n"; n += 1 }
+        g.edges.push(Edge { from: o.from, event, to })
+    }
+}
+
+fn Graph.taken(g: Graph, from: u64, event: str, to: u64) -> bool {
+    for e in g.edges {
+        if e.from == from && e.event == event && e.to != to { return true }
+    }
+    false
+}
+
+fn Graph.has_key(g: Graph, key: str) -> bool {
+    for s in g.states { if s.key == key { return true } }
+    false
+}
+
+fn Graph.add(mut g: Graph, kind: Kind, key: str, note: str, outs: Vec<Out>) -> u64 {
+    let unique = key.clone()
+    let n: u64 = 2
+    while g.has_key(unique) { unique = "$key $n"; n += 1 }
+    let id = g.states.len()
+    g.states.push(State { key: unique, kind, note: note.clone() })
+    g.connect(outs, id)
+    id
+}
+
+/// Joins `outs` to the one final state for this way out.
+fn Graph.finish(mut g: Graph, kind: Kind, key: str, outs: Vec<Out>) {
+    if outs.is_empty() { return }
+    g.notable += 1
+    for i in 0..g.states.len() {
+        if g.states[i].kind == kind && g.states[i].key == key { g.connect(outs, i); return }
+    }
+    let _ = g.add(kind, key, "", outs)
+}
+
+/// Undoes everything added since the marks.
+fn Graph.rewind(mut g: Graph, states: u64, edges: u64) {
+    g.states.truncate(states)
+    g.edges.truncate(edges)
+}
+
+fn quote_json(s: str) -> str {
+    // `<` is escaped so a chart can sit inside a <script> element.
+    std.json.encode<str>(s).replace("<", "\\u003c")
+}
+
+/// The graph as XState MachineJSON.
+pub fn Graph.to_json(g: Graph) -> str {
+    let states: Vec<str> = []
+    for i in 0..g.states.len() {
+        let s = g.states[i]
+        let fields: Vec<str> = []
+        if !s.note.is_empty() { fields.push("\"description\": ${quote_json(s.note)}") }
+        let extra = match s.kind {
+            .Step => ""
+            .Branch => "\"tags\": [\"shape:diamond\"]"
+            .Loop => "\"tags\": [\"shape:hexagon\"]"
+            .Handled => "\"tags\": [\"color:orange\"]"
+            .Cleanup => "\"tags\": [\"color:slateblue\"]"
+            .Failed => "\"type\": \"final\", \"tags\": [\"error\"]"
+            .Done => "\"type\": \"final\""
+        }
+        if !extra.is_empty() { fields.push(extra.clone()) }
+        let on: Vec<str> = []
+        for e in g.edges {
+            if e.from == i { on.push("${quote_json(e.event)}: { \"target\": ${quote_json(g.states[e.to].key)} }") }
+        }
+        if !on.is_empty() { fields.push("\"on\": { ${std.text.join(on, ", ")} }") }
+        states.push("    ${quote_json(s.key)}: { ${std.text.join(fields, ", ")} }")
+    }
+    let id = g.name.replace(".", "_")
+    "{\n  \"id\": ${quote_json(id)},\n  \"initial\": ${quote_json(g.states[g.first].key)},\n  \"states\": {\n${std.text.join(states, ",\n")}\n  }\n}\n"
+}
+
+/// How many calls in the function can fail, and how many errors it handles itself.
+pub fn Graph.count(g: Graph, kind: Kind) -> u64 {
+    let n: u64 = 0
+    for s in g.states { if s.kind == kind { n += 1 } }
+    n
+}

@@ -1,0 +1,229 @@
+namespace errpath
+
+const EACH: str = "fn each(n: u64, f: u64 -> u64 fails E) -> u64 fails E { f(n)? }
+"
+
+/// "from -event-> to" for every edge, in order.
+fn edges_of(g: Graph) -> str { std.text.join(["${g.states[e.from].key} -${e.event}-> ${g.states[e.to].key}" for e in g.edges], "\n") }
+
+/// The edges of the function `name` in `src`.
+fn paths(src: str, name: str) -> str fails { bsyntax.Rejected, NotFound } {
+    let f = File { path: "t.blood", src: src.clone(), tree: bsyntax.parse(src)? }
+    let ix = Index {}
+    ix.add_file(f)
+    ix.add_sigs("fn std.num.parse_u64(s: str) -> u64 fails { std.Malformed, std.Overflow }\nfn std.Map.lookup<K, V>(m: Map<K, V>, k: K) -> Option<V>\n")
+    for found in functions(f) {
+        if found.name == "t.$name" && analyse(f, ix, found) is .Some(g) {
+            return edges_of(g)
+        }
+    }
+    fail NotFound {}
+}
+
+const FNS: str = "namespace t
+struct A {}
+struct B {}
+enum E { X, Y }
+fn a() -> u64 fails { A } { fail A {} }
+fn ab() -> u64 fails { A, B } { a()? }
+fn e() -> u64 fails { E } { fail .X }
+"
+
+test "each ? is a step with an exit per error" {
+    assert paths("${FNS}fn f() -> u64 fails { A, B } { let x = ab()?\n x + a()? }", "f")? == "ab -A-> A\nab -B-> B\nab -ok-> a\na -A-> A\na -ok-> Success"
+}
+
+test "std signatures name errors" {
+    assert paths("${FNS}fn f(s: str) -> u64 fails { std.Malformed, std.Overflow } { std.num.parse_u64(s)? }", "f")? == "parse_u64 -Malformed-> Malformed\nparse_u64 -Overflow-> Overflow\nparse_u64 -ok-> Success"
+}
+
+test "a branch with nothing fallible is left out" {
+    assert paths("${FNS}fn f(n: u64) -> u64 fails { A } { let x = if n > 1 { 2 } else { 3 }\n a()? + x }", "f")? == "a -A-> A\na -ok-> Success"
+}
+
+test "a branch that fails is kept" {
+    assert paths("${FNS}fn f(n: u64) -> u64 fails { A } { if n > 1 { fail A {} }\n n }", "f")? == "if -yes-> fail\nfail -A-> A\nif -no-> Success"
+}
+
+test "catch takes the errors it names and lets the rest out" {
+    assert paths("${FNS}fn f() -> u64 fails { B } { try { ab()? } catch { A { .. } => 0, _ => ? } }", "f")? == "ab -B-> B\nab -A-> catch A\nab -ok-> Success\ncatch A -handled-> Success"
+}
+
+test "a variant arm leaves the other variants to the last arm" {
+    assert paths("${FNS}fn f() -> u64 { try { e()? } catch { E.X => 0, _ => 1 } }", "f")? == "e -X-> catch X\ne -E-> catch any error\ne -ok-> Success\ncatch X -handled-> Success\ncatch any error -handled-> Success"
+}
+
+test "a failure in a catch arm leaves the function" {
+    assert paths("${FNS}fn f() -> u64 fails { B } { try { a()? } catch { A { .. } => fail B {} } }", "f")? == "a -A-> catch A\ncatch A -handled-> fail\nfail -B-> B\na -ok-> Success"
+}
+
+test "?? on a call that fails shows the dropped error, on an Option it doesn't" {
+    assert paths("${FNS}fn f() -> u64 { a() ?? 0 }", "f")? == "a -ok-> Success\na -A-> Success"
+    assert paths("${FNS}fn f(m: Map<u64, u64>) -> u64 fails { A } { a()? + (m.lookup(1) ?? 0) }", "f")? == "a -A-> A\na -ok-> Success"
+}
+
+test "a loop goes round, breaks and returns" {
+    assert paths("${FNS}fn f(n: u64) -> u64 fails { A } { loop (i: u64 = 0) { if i > n { break i }\n let x = a()?\n continue(i + x) } }", "f")? == "loop -next-> if\nif -no-> a\na -A-> A\na -ok-> loop\nif -yes-> Success"
+    assert paths("${FNS}fn f(n: u64) -> u64 fails { A } { for i in 0..n { a()? }\n n }", "f")? == "for -next-> a\na -A-> A\na -ok-> for\nfor -done-> Success"
+}
+
+test "a loop's own break isn't a way out of the branch around it" {
+    assert paths("${FNS}fn f(c: bool) -> u64 fails { A } { if c { while true { break } }\n a()? }", "f")? == "a -A-> A\na -ok-> Success"
+}
+
+test "a guarded catch arm may pass the error to the next one" {
+    assert paths("${FNS}fn f(c: bool) -> u64 { try { a()? } catch { A { .. } if c => 0, _ => 1 } }", "f")? == "a -A-> catch A\na -A 2-> catch any error\na -ok-> Success\ncatch A -handled-> Success\ncatch any error -handled-> Success"
+}
+
+test "variants no arm names pass out through _ => ?" {
+    assert paths("${FNS}fn f() -> u64 fails { E } { try { e()? } catch { E.X => 0, _ => ? } }", "f")? == "e -E-> E\ne -X-> catch X\ne -ok-> Success\ncatch X -handled-> Success"
+}
+
+test "a closure is a loop its caller runs" {
+    assert paths("${FNS}${EACH}fn f() -> u64 fails { A } { each(1) { x => a()? }? }", "f")? == "each closure -runs-> a\na -A-> A\na -ok-> each closure\neach closure -done-> Success"
+}
+
+test "?? on a call takes its closure's failures, not its arguments'" {
+    assert paths("${FNS}${EACH}fn f() -> u64 fails { A } { each(a()?) { x => ab()? } ?? 0 }", "f")? == "a -A-> A\na -ok-> each closure\neach closure -runs-> ab\nab -ok-> each closure\nab -A-> each ??\nab -B-> each ??\neach ?? -handled-> Success\neach closure -done-> Success"
+}
+
+test "defer runs on every way out, errdefer only on failures" {
+    assert paths("${FNS}fn f() -> u64 fails { A } { defer x()\n a()? }", "f")? == "a -A-> defer\ndefer -done-> A\na -ok-> defer 2\ndefer 2 -done-> Success"
+    assert paths("${FNS}fn f() -> u64 fails { A } { errdefer x()\n a()? }", "f")? == "a -A-> errdefer\nerrdefer -done-> A\na -ok-> Success"
+}
+
+test "defers run last first, and only those already reached" {
+    assert paths("${FNS}fn f() -> u64 fails { A } { a()?\n defer x()\n errdefer y()\n a()? }", "f")? == "a -A-> A\na -ok-> a 2\na 2 -A-> errdefer\nerrdefer -done-> defer\ndefer -done-> A\na 2 -ok-> defer 2\ndefer 2 -done-> Success"
+}
+
+test "a failing defer fails a normal exit but not one already failing" {
+    assert paths("${FNS}fn f() -> u64 fails { A, B } { defer b()?\n a()? }\nfn b() fails { B } {}", "f")? == "a -A-> defer\ndefer -done-> b\nb -ok-> A\nb -B-> A\na -ok-> defer 2\ndefer 2 -done-> b 2\nb 2 -B-> B\nb 2 -ok-> Success"
+}
+
+test "leaving a loop runs the defers inside it, not those outside" {
+    assert paths("${FNS}fn f(c: bool) -> u64 fails { A } { defer x()\n for i in 0..3 { defer y()\n if c { break }\n a()? }\n 1 }", "f")? == "for -next-> if\nif -yes-> defer\nif -no-> a\na -A-> defer 2\ndefer 2 -done-> defer 3\ndefer 3 -done-> A\na -ok-> defer 4\ndefer 4 -done-> for\ndefer -done-> defer 5\nfor -done-> defer 5\ndefer 5 -done-> Success"
+}
+
+test "? on an Option leaves with None, on a Result with its error" {
+    assert paths("${FNS}fn o() -> Option<u64> { .None }\nfn f() -> Option<u64> { .Some(o()?) }", "f")? == "o -none-> None\no -ok-> Success"
+    assert paths("${FNS}fn r() -> Result<u64, B> { .Ok(1) }\nfn f() -> u64 fails { B } { let x = r()\n x? }", "f")? == "x -B-> B\nx -ok-> Success"
+}
+
+test "a receiver's type picks its method" {
+    let types = "struct P { q: Q }\nstruct Q {}\nfn P.go(p: P) fails { A } {}\nfn Q.go(q: Q) fails { B } {}\nfn P.next(p: P) -> Q { p.q }\n"
+    let want = "go -B-> B\ngo -ok-> Success"
+    assert paths("${FNS}${types}fn f(p: P) fails { A, B } { p.q.go()? }", "f")? == want
+    assert paths("${FNS}${types}fn f(p: P) fails { A, B } { p.next().go()? }", "f")? == want
+    assert paths("${FNS}${types}fn f(p: P) fails { A, B } { let z = p.next()\n z.go()? }", "f")? == want
+    assert paths("${FNS}${types}fn f(ps: Vec<P>) fails { A, B } { for p in ps { p.q.go()? } }", "f")? == "for -next-> go\ngo -B-> B\ngo -ok-> for\nfor -done-> Success"
+}
+
+test "fail names its error from a helper, a variant or what was caught" {
+    let errs = "enum Io { Gone }\nfn gone(n: u64) -> Io { .Gone }\n"
+    let want = "fail -Io-> Io"
+    assert paths("${FNS}${errs}fn f() fails { A, Io } { fail gone(1) }", "f")? == want
+    assert paths("${FNS}${errs}fn f() fails { A, Io } { fail .Gone }", "f")? == want
+    assert paths("${FNS}${errs}fn f() fails { A, Io } { fail Io.Gone }", "f")? == want
+    assert paths("${FNS}fn f() fails { A, B } { try { ab()? } catch { e => fail e } }", "f")? == "ab -A-> catch e\nab -B-> catch e\ncatch e -handled-> fail\nfail -A-> A\nfail -B-> B\nab -ok-> Success"
+}
+
+test "try with no catch keeps its block's errors, not its arguments'" {
+    assert paths("${FNS}fn f() { let r = try { a()? } }", "f")? == "a -ok-> Success\na -A-> Success"
+    assert paths("${FNS}fn g(n: u64) fails { B } {}\nfn f() fails { A } { let r = try g(a()?) }", "f")? == "a -A-> A\na -ok-> Success"
+}
+
+test "a shared method name doesn't decide a type" {
+    let two = "struct P {}\nstruct Q {}\nfn P.copy(p: P) -> P {}\nfn P.go(p: P) fails { A } {}\nfn Q.go(q: Q) fails { B } {}\n"
+    assert paths("${FNS}${two}fn f(q: Q) fails { A, B } { q.clone().go()? }", "f")? == "go -B-> B\ngo -ok-> Success"
+    assert paths("${FNS}${two}fn f() fails { A, B } { x.copy().go()? }", "f")? == "go -A or B-> A or B\ngo -ok-> Success"
+}
+
+test "arms for every variant leave nothing to pass on" {
+    assert paths("${FNS}fn f() -> u64 fails { E } { try { e()? } catch { E.X => 0, E.Y => 1, _ => ? } }", "f")? == "e -X-> catch X\ne -Y-> catch Y\ne -ok-> Success\ncatch X -handled-> Success\ncatch Y -handled-> Success"
+}
+
+test "an arm that looks inside an error lets the rest of it by" {
+    assert paths("${FNS}fn f() -> u64 fails { A } { try { a()? } catch { A { kind: .Gone, .. } => 0, _ => ? } }", "f")? == "a -A-> A\na -A 2-> catch A\na -ok-> Success\ncatch A -handled-> Success"
+    assert paths("${FNS}fn f() -> u64 { try { a()? } catch { A { kind, .. } => 0, _ => 1 } }", "f")? == "a -A-> catch A\na -ok-> Success\ncatch A -handled-> Success"
+}
+
+test "an early return after a defer is kept, though both share the cleanup" {
+    assert paths("${FNS}fn f(c: bool, d: bool) -> u64 { defer x()\n if c { return 1 }\n if d { return 2 }\n 3 }", "f")? == "if -yes-> defer\ndefer -done-> Success\nif -no-> if 2\nif 2 -yes-> defer\nif 2 -no-> defer 2\ndefer 2 -done-> Success"
+}
+
+test "return leaves the closure, not the function" {
+    assert paths("${FNS}${EACH}fn f() -> u64 fails { A } { each(1) { x => defer x()\n for i in 0..3 { if x > i { return 5 } }\n a()? }? }", "f")? == "each closure -runs-> for\nfor -next-> if\nif -yes-> defer\nif -no-> for\nfor -done-> a\na -A-> defer 2\ndefer 2 -done-> A\na -ok-> defer 3\ndefer 3 -done-> each closure\ndefer -done-> each closure\neach closure -done-> Success"
+}
+
+test "a closure that can't fail is left out" {
+    assert paths("${FNS}${EACH}fn f() -> u64 fails { A } { each(1) { x => if x > 0 { return 5 }\n 1 }\n a()? }", "f")? == "a -A-> A\na -ok-> Success"
+}
+
+test "continue and catch run the defers they leave" {
+    assert paths("${FNS}fn f(c: bool) -> u64 fails { A } { for i in 0..3 { defer y()\n if c { continue }\n a()? }\n 1 }", "f")? == "for -next-> if\nif -yes-> defer\ndefer -done-> for\nif -no-> a\na -A-> defer 2\ndefer 2 -done-> A\na -ok-> defer 3\ndefer 3 -done-> for\nfor -done-> Success"
+    assert paths("${FNS}fn f() -> u64 { try { defer x()\n a()? } catch { _ => 0 } }", "f")? == "a -A-> defer\na -ok-> defer 2\ndefer -done-> catch any error\ndefer 2 -done-> Success\ncatch any error -handled-> Success"
+}
+
+test "a guess at a method keeps to what the function declares" {
+    let two = "struct C {}\nstruct P {}\nstruct Q {}\nfn P.go(p: P) fails { A } {}\nfn Q.go(q: Q) fails { C } {}\n"
+    assert paths("${FNS}${two}fn f() fails { A, B } { x.go()? }", "f")? == "go -A-> A\ngo -ok-> Success"
+}
+
+test "a method returning Self has its owner's type" {
+    let two = "struct P {}\nstruct Q {}\nfn P.go(p: P) fails { A } {}\nfn Q.go(q: Q) fails { B } {}\nfn Q.next(q: Q) -> Self { q }\n"
+    assert paths("${FNS}${two}fn f(q: Q) fails { A, B } { q.next().go()? }", "f")? == "go -B-> B\ngo -ok-> Success"
+}
+
+test "a guess after ? skips functions that can't fail" {
+    let two = "struct P {}\nstruct Q {}\nfn P.go(p: P) fails { A } {}\nfn Q.go(q: Q) {}\n"
+    assert paths("${FNS}${two}fn f() fails { A, B } { x.go()? }", "f")? == "go -A-> A\ngo -ok-> Success"
+}
+
+test "locals outlive a catch arm" {
+    let two = "struct P {}\nstruct Q {}\nfn P.go(p: P) fails { A } {}\nfn Q.go(q: Q) fails { B } {}\n"
+    assert paths("${FNS}${two}fn f(q: Q) fails { A, B } { try { a()? } catch { _ => 0 }\n q.go()? }", "f")? == "a -A-> catch any error\na -ok-> go\ncatch any error -handled-> go\ngo -B-> B\ngo -ok-> Success"
+}
+
+test "an unknown call fails with what the function declares" {
+    assert paths("${FNS}fn f() fails { A } { x.unheard()? }", "f")? == "unheard -A-> A\nunheard -ok-> Success"
+    assert paths("${FNS}fn f() fails { A, B } { x.unheard()? }", "f")? == "unheard -A or B-> A or B\nunheard -ok-> Success"
+    assert paths("${FNS}fn f() -> u64 { x.unheard() ?? 0 }", "f")? == "unheard -ok-> Success\nunheard -none or error-> Success"
+}
+
+test "a method after ? takes its errors from the functions that can fail" {
+    assert paths("${FNS}fn P.go(p: P) -> u64 fails { B } { fail B {} }\nfn Q.go(q: Q) -> u64 { 1 }\nfn f(p: P) -> u64 fails { B } { p.go()? }", "f")? == "go -B-> B\ngo -ok-> Success"
+}
+
+test "signature files give fields, results and rows" {
+    let ix = Index {}
+    ix.add_sigs("struct p.Box { at: Map<u64, str>, n: p.N, .. }\nfn p.Box.map<T: (A) -> B>(b: Box, f: (T) -> U fails E) -> Vec<U> fails { std.NotFound, E }\n")
+    assert ix.fields.get("p.Box.at")? == "Map<u64, str>" && ix.fields.get("p.Box.n")? == "p.N"
+    let sig = ix.sigs.get_cloned("p.Box.map") ?? fail NotFound {}
+    assert sig.ret == "Vec<U>" && sig.forwards && std.text.join(sig.row, ",") == "NotFound"
+}
+
+test "chart JSON can't close its script element" {
+    let g = Graph { name: "t.f", ns: "t", states: [State { key: "</script>", kind: .Done, note: "" }] }
+    assert !g.to_json().contains("</script>")
+}
+
+test "a folder may be named like a source file, and its tests and manifests are left out" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/w/app.blood/sub")?
+        for name in ["package.blood", "a.blood", "a_tests.blood", "notes.md", "sub/b.blood"] { std.sys.Fs.write("/w/app.blood/$name", std.bytes.of_str("").clone())? }
+        let found: Vec<str> = []
+        blood_files("/w/app.blood", mut found)?
+        found.sort()
+        assert std.text.join(found, " ") == "/w/app.blood/a.blood /w/app.blood/sub/b.blood"
+    }
+}
+
+test "the project is the outermost workspace, else the nearest package" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/w/pkg/app/src")?
+        for name in ["pkg/package.blood", "pkg/app/package.blood", "pkg/app/src/a.blood"] { std.sys.Fs.write("/w/$name", std.bytes.of_str("").clone())? }
+        assert (project_root("/w/pkg/app/src/a.blood")? ?? "") == "/w/pkg/app"
+        std.sys.Fs.write("/w/workspace.blood", std.bytes.of_str("").clone())?
+        assert (project_root("/w/pkg/app/src")? ?? "") == "/w"
+    }
+}

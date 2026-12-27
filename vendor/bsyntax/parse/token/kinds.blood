@@ -1,0 +1,131 @@
+namespace bsyntax;
+
+@derive(Eq, bsyntax.Tokens, Copy)
+pub enum Keyword {
+    @bsyntax.Tokens(spell: "_") Wild
+    @bsyntax.Tokens(spell: "namespace") Namespace
+    @bsyntax.Tokens(spell: "priv") Priv
+    @bsyntax.Tokens(spell: "fn") Fn
+    @bsyntax.Tokens(spell: "struct") Struct
+    @bsyntax.Tokens(spell: "enum") Enum
+    @bsyntax.Tokens(spell: "const") Const
+    @bsyntax.Tokens(spell: "test") Test
+    @bsyntax.Tokens(spell: "requires") Requires
+    @bsyntax.Tokens(spell: "ensures") Ensures
+    @bsyntax.Tokens(spell: "view") View
+    @bsyntax.Tokens(spell: "mut") Mut
+    @bsyntax.Tokens(spell: "move") Move
+    @bsyntax.Tokens(spell: "let") Let
+    @bsyntax.Tokens(spell: "if") If
+    @bsyntax.Tokens(spell: "else") Else
+    @bsyntax.Tokens(spell: "match") Match
+    @bsyntax.Tokens(spell: "loop") Loop
+    @bsyntax.Tokens(spell: "for") For
+    @bsyntax.Tokens(spell: "recur") Recur
+    @bsyntax.Tokens(spell: "continue") Continue
+    @bsyntax.Tokens(spell: "while") While
+    @bsyntax.Tokens(spell: "return") Return
+    @bsyntax.Tokens(spell: "break") Break
+    @bsyntax.Tokens(spell: "region") Region
+    @bsyntax.Tokens(spell: "self") SelfValue
+    @bsyntax.Tokens(spell: "Self") SelfType
+    @bsyntax.Tokens(spell: "true") True
+    @bsyntax.Tokens(spell: "false") False
+}
+
+@derive(Eq, bsyntax.Tokens, Copy)
+pub enum ExprHead {
+    @bsyntax.Tokens(spell: "assert") Assert
+    @bsyntax.Tokens(spell: "fail") Fail
+    @bsyntax.Tokens(spell: "try") Try
+    @bsyntax.Tokens(spell: "provide") Provide
+    @bsyntax.Tokens(spell: "scope") Scope
+    @bsyntax.Tokens(spell: "fork") Fork
+    @bsyntax.Tokens(spell: "all") All
+    @bsyntax.Tokens(spell: "race") Race
+    @bsyntax.Tokens(spell: "quote") Quote
+    @bsyntax.Tokens(spell: "race_ok") RaceOk
+    @bsyntax.Tokens(spell: "with_timeout") WithTimeout
+}
+
+@derive(Eq, bsyntax.Tokens, Copy)
+pub enum TypeHead {
+    /// `dyn Shape`: a trait object. A type head only in type position, so an identifier or
+    /// field named `dyn` keeps working. Resolve refuses it until trait objects have a runtime;
+    /// the legacy `any Shape` spelling is gone, so `any` is an ordinary word everywhere.
+    @bsyntax.Tokens(spell: "dyn") Dyn
+    @bsyntax.Tokens(spell: "buf") Buf
+    @bsyntax.Tokens(spell: "simd") Simd
+    @bsyntax.Tokens(spell: "String") String
+    @bsyntax.Tokens(spell: "Substring") Substring
+}
+
+@derive(Eq, bsyntax.Tokens, Copy)
+pub enum ContextWord {
+    @bsyntax.Tokens(spell: "is") Is
+    @bsyntax.Tokens(spell: "as") As
+    @bsyntax.Tokens(spell: "in") In
+    @bsyntax.Tokens(spell: "where") Where
+    @bsyntax.Tokens(spell: "from") From
+    @bsyntax.Tokens(spell: "needs") Needs
+    @bsyntax.Tokens(spell: "fails") Fails
+    @bsyntax.Tokens(spell: "catch") Catch
+    @bsyntax.Tokens(spell: "extern") Extern
+    @bsyntax.Tokens(spell: "service") Service
+    @bsyntax.Tokens(spell: "layer") Layer
+    @bsyntax.Tokens(spell: "bundle") Bundle
+    @bsyntax.Tokens(spell: "default") Default
+    @bsyntax.Tokens(spell: "trait") Trait
+    @bsyntax.Tokens(spell: "impl") Impl
+    @bsyntax.Tokens(spell: "type") Type
+    @bsyntax.Tokens(spell: "linear") Linear
+    @bsyntax.Tokens(spell: "defer") Defer
+    @bsyntax.Tokens(spell: "copy") Copy
+    @bsyntax.Tokens(spell: "errdefer") Errdefer
+    @bsyntax.Tokens(spell: "shareable") Shareable
+    @bsyntax.Tokens(spell: "pub") Pub
+    @bsyntax.Tokens(spell: "prop") Prop
+}
+
+@derive(Eq, bsyntax.Tokens, Copy)
+pub enum Punct {
+    @bsyntax.Tokens(spell: "@") At
+    @bsyntax.Tokens(spell: "$$") Dollar
+    @bsyntax.Tokens(spell: "?") Question
+    @bsyntax.Tokens(spell: "(") LParen
+    @bsyntax.Tokens(spell: ")") RParen
+    @bsyntax.Tokens(spell: "{") LBrace
+    @bsyntax.Tokens(spell: "}") RBrace
+    @bsyntax.Tokens(spell: "[") LBracket
+    @bsyntax.Tokens(spell: "]") RBracket
+    @bsyntax.Tokens(spell: ",") Comma
+    @bsyntax.Tokens(spell: ";") Semi
+    @bsyntax.Tokens(spell: ":") Colon
+    @bsyntax.Tokens(spell: ".") Dot
+    @bsyntax.Tokens(spell: "=") Assign
+    @bsyntax.Tokens(spell: "<") Lt
+    @bsyntax.Tokens(spell: ">") Gt
+    @bsyntax.Tokens(spell: "+") Plus
+    @bsyntax.Tokens(spell: "-") Minus
+    @bsyntax.Tokens(spell: "*") Star
+    @bsyntax.Tokens(spell: "/") Slash
+    @bsyntax.Tokens(spell: "%") Percent
+    @bsyntax.Tokens(spell: "&") Amp
+    @bsyntax.Tokens(spell: "|") Pipe
+    @bsyntax.Tokens(spell: "^") Caret
+    @bsyntax.Tokens(spell: "!") Bang
+    @bsyntax.Tokens(spell: "~") Tilde
+    @bsyntax.Tokens(spell: "..") Range
+    @bsyntax.Tokens(spell: "...") Ellipsis
+    @bsyntax.Tokens(spell: "->") Arrow
+    @bsyntax.Tokens(spell: "=>") FatArrow
+    @bsyntax.Tokens(spell: "==") Eq
+    @bsyntax.Tokens(spell: "!=") Ne
+    @bsyntax.Tokens(spell: "<=") Le
+    @bsyntax.Tokens(spell: ">=") Ge
+    @bsyntax.Tokens(spell: "<<") Shl
+    @bsyntax.Tokens(spell: ">>") Shr
+    @bsyntax.Tokens(spell: "&&") And
+    @bsyntax.Tokens(spell: "||") Or
+    @bsyntax.Tokens(spell: "??") Coalesce
+}

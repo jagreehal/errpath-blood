@@ -1,0 +1,99 @@
+/// The ways out of a function: failures, returns, and the cleanups they run.
+namespace errpath
+
+/// The name for an error nothing names: outside a `try` it must be one the function declares.
+fn own_error(g: Graph) -> str {
+    if g.row.len() > 3 { "one of ${g.row.len()} errors" }
+    else if !g.row.is_empty() { std.text.join(g.row, " or ") }
+    else if g.forwards { "closure's error" }
+    else if wrapped(g.ret) is .Errors { row } { std.text.join(row, " or ") }
+    else { UNKNOWN }
+}
+
+/// Sends a failure to the innermost catch arm that takes it, else out of the function.
+fn raise(cx: Cx, mut g: Graph, from: u64, event: str, error: str) {
+    let t = g.tries.len()
+    while t > 0 {
+        t -= 1
+        let hit = false
+        let caught: Vec<str> = []
+        for a in 0..g.tries[t].catches.len() {
+            let any = g.tries[t].catches[a].names.is_empty()
+            let whole = g.tries[t].catches[a].names.contains(error)
+            // An unnamed error could be any of the arms' errors.
+            let variants = [n.clone() for n in g.tries[t].catches[a].names if n.starts_with("$error.")]
+            let some = error == UNKNOWN || !variants.is_empty()
+            if !any && !whole && !some { continue }
+            let label = if any || whole { event.clone() } else { g.tries[t].catches[a].label.clone() }
+            let depth = g.tries[t].cleanups
+            let outs = unwind(cx, mut g, after(from, label), depth, true, "catch $t $a")
+            for o in move outs { g.tries[t].catches[a].hits.push(move o) }
+            if !g.tries[t].catches[a].errors.contains(error) { g.tries[t].catches[a].errors.push(error.clone()) }
+            hit = true
+            if g.tries[t].catches[a].guarded { continue }
+            if any || whole { return }
+            for v in variants { if !caught.contains(v) { caught.push(v.clone()) } }
+            // Every variant has its arm, so none is left for the later ones.
+            if !caught.is_empty() && caught.len() == cx.ix.variant_count(error) { return }
+        }
+        // The checker makes the arms cover every error unless a last `_ => ?` passes it on.
+        if hit && !g.tries[t].pass_on { return }
+    }
+    let name = if error == UNKNOWN { own_error(g) } else { error.clone() }
+    let outs = unwind(cx, mut g, after(from, if event == UNKNOWN { name.clone() } else { event.clone() }), 0, true, "fail $name")
+    g.finish(.Failed, name, outs)
+}
+
+/// Leaves the function without failing.
+fn leave(cx: Cx, mut g: Graph, key: str, move outs: Vec<Out>) {
+    // Counted here: a shared cleanup may already lead to this exit, leaving nothing for `finish`.
+    if !outs.is_empty() { g.notable += 1 }
+    let at = unwind(cx, mut g, move outs, 0, false, "return $key")
+    g.finish(.Done, key, at)
+}
+
+/// Runs the cleanups pending above `depth`, last written first, on the way to `dest`.
+fn unwind(cx: Cx, mut g: Graph, move outs: Vec<Out>, depth: u64, failing: bool, dest: str) -> Vec<Out> {
+    let at = move outs
+    let held: Vec<Cleanup> = []
+    while g.cleanups.len() > depth && !at.is_empty() {
+        let c = g.cleanups.pop() ?? break
+        held.push(c.clone())
+        if failing || !c.on_fail { at = run_cleanup(cx, mut g, c, failing, dest, move at) }
+    }
+    while !held.is_empty() { g.cleanups.push(held.pop() ?? break) }
+    at
+}
+
+fn catch_all(g: Graph, body: bsyntax.SurfaceExprId) -> TryFrame {
+    TryFrame { catches: [Catch { label: "", names: [], guarded: false, body, pat: .None, errors: [], hits: [] }], pass_on: false, cleanups: g.cleanups.len() }
+}
+
+/// The failures the innermost `catch_all` took.
+fn taken_hits(mut g: Graph) -> Vec<Out> {
+    let frame = g.tries.pop() ?? return []
+    let out: Vec<Out> = []
+    for c in frame.catches { for o in c.hits { out.push(Out { from: o.from, event: o.event.clone() }) } }
+    out
+}
+
+fn run_cleanup(cx: Cx, mut g: Graph, c: Cleanup, failing: bool, dest: str, move ins: Vec<Out>) -> Vec<Out> {
+    for i in 0..g.drawn.len() {
+        if g.drawn[i].id == c.id && g.drawn[i].dest == dest {
+            let state = g.drawn[i].state
+            g.connect(ins, state)
+            return []
+        }
+    }
+    let state = g.add(.Cleanup, if c.on_fail { "errdefer" } else { "defer" }, note_of(cx, c.action), ins)
+    g.drawn.push(Drawn { id: c.id, dest: dest.clone(), state })
+    // Tries opened after the `defer` are already left.
+    let held: Vec<TryFrame> = []
+    while g.tries.len() > c.tries { held.push(g.tries.pop() ?? break) }
+    // While failing, the first failure wins, so the cleanup's own goes nowhere.
+    if failing { let frame = catch_all(g, c.action); g.tries.push(move frame) }
+    let outs = walk(cx, mut g, c.action, after(state, "done"))
+    if failing { outs = joined(move outs, taken_hits(mut g)) }
+    while !held.is_empty() { g.tries.push(held.pop() ?? break) }
+    outs
+}

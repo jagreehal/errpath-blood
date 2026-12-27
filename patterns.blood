@@ -1,0 +1,67 @@
+/// What `catch` arms and other patterns take and bind.
+namespace errpath
+
+fn pat_text(cx: Cx, id: bsyntax.SurfacePatId) -> str { short(text_of(cx.file, cx.file.tree.pats[id.index()].span)) }
+
+/// The error names a catch pattern takes; empty when it takes any.
+fn pat_names(cx: Cx, id: bsyntax.SurfacePatId) -> Vec<str> {
+    match cx.file.tree.pats[id.index()].kind {
+        .Name { path } => if path.contains(".") || (!path.is_empty() && std.text.is_ascii_upper(path.byte(0))) { error_names(path) } else { [] }
+        .Variant { path, .. } => error_names(path)
+        .Or { alts } => {
+            let all: Vec<str> = []
+            for a in alts { for n in pat_names(cx, a) { all.push(n.clone()) } }
+            all
+        }
+        _ => []
+    }
+}
+
+/// `IoError` for `std.sys.IoError`; `LoadError.Missing`, only some of a type, for a variant.
+fn error_names(path: str) -> Vec<str> {
+    let parent = parent_part(path)
+    if !parent.is_empty() && std.text.is_ascii_upper(parent.byte(0)) { ["$parent.${last_part(path)}"] } else { [last_part(path)] }
+}
+
+/// Whether a pattern looks inside the error, as `IoError { kind: .NotFound, .. }` does, so that
+/// some of that error passes it by.
+fn is_picky(cx: Cx, id: bsyntax.SurfacePatId) -> bool {
+    match cx.file.tree.pats[id.index()].kind {
+        .Variant { fields, .. } => { for f in fields { if !takes_all(cx, f.pat) { return true } }
+            false }
+        .Or { alts } => { for a in alts { if is_picky(cx, a) { return true } }
+            false }
+        _ => false
+    }
+}
+
+fn takes_all(cx: Cx, id: bsyntax.SurfacePatId) -> bool {
+    match cx.file.tree.pats[id.index()].kind {
+        .Wildcard => true
+        .Name { path } => !path.contains(".") && !path.is_empty() && !std.text.is_ascii_upper(path.byte(0))
+        .Tuple { items } => { for p in items { if !takes_all(cx, p) { return false } }
+            true }
+        _ => false
+    }
+}
+
+fn catch_label(cx: Cx, id: bsyntax.SurfacePatId) -> str {
+    match cx.file.tree.pats[id.index()].kind {
+        .Variant { path, .. } => last_part(path)
+        .Name { path } => last_part(path)
+        .Wildcard => "any error"
+        .Or { alts } => std.text.join([catch_label(cx, a) for a in alts], " or ")
+        _ => pat_text(cx, id).replace(".", " ")
+    }
+}
+
+/// Hides outer names a pattern rebinds; the parts' own types aren't worked out.
+fn bind_pat(cx: Cx, mut g: Graph, id: bsyntax.SurfacePatId) {
+    match cx.file.tree.pats[id.index()].kind {
+        .Name { path } => if !path.contains(".") { bind(mut g, path, no_type()) }
+        .Variant { fields, .. } => { for f in fields { bind_pat(cx, mut g, f.pat) } }
+        .Tuple { items } => { for p in items { bind_pat(cx, mut g, p) } }
+        .Or { alts } => { for p in alts { bind_pat(cx, mut g, p) } }
+        _ => {}
+    }
+}

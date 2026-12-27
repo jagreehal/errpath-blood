@@ -1,0 +1,279 @@
+/// Which errors each function can fail with, by name.
+namespace errpath
+
+pub struct File { pub path: str, pub src: str, pub tree: bsyntax.Surface }
+
+/// An error whose type no signature names.
+const UNKNOWN: str = "error"
+
+/// A type as written, and the name it was written under, which decides what it resolves to.
+pub struct Ty { text: str, ns: str }
+
+/// What a call can come back with. `forwards`: it also fails as its closure argument does.
+pub struct Sig { row: Vec<str>, forwards: bool, ret: str }
+
+pub struct Index {
+    /// By full name.
+    sigs: Map<str, Sig> = Map.new()
+    /// Method name to the full names that end in it.
+    by_method: Map<str, Vec<str>> = Map.new()
+    /// `ns.Struct.field` to the field's type.
+    fields: Map<str, str> = Map.new()
+    /// `Enum.Variant`, by short name.
+    variants: Set<str> = Set.new()
+}
+
+pub fn last_part(path: str) -> str {
+    let parts = path.split(".")
+    if parts.is_empty() { "" } else { parts[parts.len() - 1].trim().clone() }
+}
+
+fn parent_part(path: str) -> str {
+    let parts = path.split(".")
+    if parts.len() < 2 { "" } else { parts[parts.len() - 2].clone() }
+}
+
+/// `a.B` for `a.B.c`; empty when nothing encloses it.
+fn owner_path(path: str) -> str {
+    let last = last_part(path).len()
+    if last < path.len() { path[0..path.len() - last - 1].clone() } else { "" }
+}
+
+pub fn text_of(f: File, span: bsyntax.TextSpan) -> str { f.src[span.lo.to_u64()..span.hi.to_u64()].clone() }
+
+fn type_name(f: File, id: bsyntax.SurfaceTyId) -> str {
+    match f.tree.types[id.index()].kind {
+        .Path { name, .. } => last_part(name)
+        _ => text_of(f, f.tree.types[id.index()].span)
+    }
+}
+
+pub fn row_of(f: File, row: bsyntax.FailsRow) -> Vec<str> {
+    match row {
+        .None => []
+        .Declared { errors } => [type_name(f, e) for e in errors]
+        // A lone letter is a type parameter: whatever the closure argument fails with.
+        .Forwarded { errors } => [type_name(f, e) for e in errors if type_name(f, e).len() > 1]
+    }
+}
+
+/// Whether a row passes on a closure's failures.
+fn forwards(f: File, row: bsyntax.FailsRow) -> bool { row is .Forwarded { .. } }
+
+fn ret_of(f: File, ret: Option<bsyntax.SurfaceTyId>) -> str {
+    if ret is .Some(id) { text_of(f, f.tree.types[id.index()].span) } else { "()" }
+}
+
+fn Index.insert(mut ix: Index, name: str, move sig: Sig) {
+    let method = last_part(name)
+    let names = ix.by_method.get(method) ?? []
+    if !names.contains(name) { names.push(name.clone()) }
+    ix.by_method.insert(method, move names)
+    ix.sigs.insert(name.clone(), move sig)
+}
+
+fn join_name(ns: str, name: str) -> str { if ns.is_empty() { name.clone() } else { "$ns.$name" } }
+
+/// A function with a body, and its full name.
+pub struct Found { pub name: str, pub ns: str, pub item: bsyntax.SurfaceItem }
+
+fn owner_of(f: File, item: bsyntax.SurfaceItem) -> str {
+    match item.kind {
+        .Impl { for_ty, .. } => type_name(f, for_ty)
+        _ => item.name.clone()
+    }
+}
+
+fn members_of(item: bsyntax.SurfaceItem) -> Vec<bsyntax.SurfaceMemberId> {
+    match item.kind {
+        .Impl { members, .. } | .Layer { members, .. } | .Service { members, .. } | .Trait { members, .. } => members.clone()
+        _ => []
+    }
+}
+
+/// Every function and signature in a file.
+pub fn functions(f: File) -> Vec<Found> {
+    let out: Vec<Found> = []
+    for item in f.tree.items {
+        if item.kind is .Fn { .. } | .Sig { .. } {
+            out.push(Found { name: join_name(item.ns, item.name), ns: item.ns.clone(), item: item.clone() })
+        }
+        let owner = join_name(item.ns, owner_of(f, item))
+        for id in members_of(item) {
+            let m = f.tree.members[id.index()]
+            if m.kind is .Fn { .. } | .Sig { .. } {
+                out.push(Found { name: "$owner.${m.name}", ns: item.ns.clone(), item: m.clone() })
+            }
+        }
+    }
+    out
+}
+
+pub fn Index.add_file(mut ix: Index, f: File) {
+    for found in functions(f) {
+        match found.item.kind {
+            .Fn { fails_row, ret, .. } | .Sig { fails_row, ret, .. } => ix.insert(found.name, Sig { row: row_of(f, fails_row), forwards: forwards(f, fails_row), ret: ret_of(f, ret) })
+            _ => {}
+        }
+    }
+    for item in f.tree.items {
+        if item.kind is .Enum { variants } { for v in variants { let _ = ix.variants.insert("${last_part(item.name)}.${v.name}") } }
+        let .Struct { fields } = item.kind else { continue }
+        for field in fields { ix.fields.insert("${join_name(item.ns, item.name)}.${field.name}", ret_of(f, .Some(field.ty))) }
+    }
+}
+
+fn before(s: str, sep: str) -> str {
+    let end = s.find(sep) ?? s.len()
+    s[0..end].clone()
+}
+
+/// Splits at the commas outside any brackets.
+fn split_top(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let depth: i64 = 0
+    let from: u64 = 0
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        if b == '(' || b == '[' || b == '{' || b == '<' { depth += 1 }
+        // The `>` of `->` closes nothing.
+        else if b == ')' || b == ']' || b == '}' || (b == '>' && !(i > 0 && text.byte(i - 1) == '-')) { depth -= 1 }
+        else if b == ',' && depth == 0 { out.push(text[from..i].trim().clone()); from = i + 1 }
+    }
+    let last = text[from..text.len()].trim()
+    if !last.is_empty() { out.push(last.clone()) }
+    out
+}
+
+/// The type after a signature's parameter list, which starts at `open`.
+fn sig_ret(line: str, open: u64) -> str {
+    let depth: u64 = 0
+    let at = open
+    while at < line.len() {
+        if line.byte(at) == '(' { depth += 1 }
+        if line.byte(at) == ')' { depth -= 1; if depth == 0 { break } }
+        at += 1
+    }
+    if at >= line.len() { return "()" }
+    let rest = line[at + 1..line.len()].clone()
+    if !rest.starts_with(" -> ") { return "()" }
+    let ret = rest[4..rest.len()].clone()
+    for end in [" from ", " needs ", " fails ", " requires ", " ensures "] { ret = ret.split(end)[0].clone() }
+    ret
+}
+
+/// Reads the toolchain's `std.sig` or `pkg.sig`: one `fn name<..>(..) -> T fails { A, B }` or
+/// `struct Name { field: T, .. }` a line.
+pub fn Index.add_sigs(mut ix: Index, text: str) {
+    for line in text.lines() {
+        if line.starts_with("struct ") && line.contains(" { ") {
+            let name = before(before(line[7..line.len()], " "), "<")
+            let body = line[(line.find(" { ") ?? 0) + 3..line.len()].trim().clone()
+            if !body.ends_with("}") { continue }
+            for field in split_top(body[0..body.len() - 1]) {
+                let colon = field.find(": ") ?? continue
+                ix.fields.insert("$name.${field[0..colon]}", field[colon + 2..field.len()].clone())
+            }
+            continue
+        }
+        if !line.starts_with("fn ") { continue }
+        let end: u64 = 3
+        while end < line.len() && line.byte(end) != '(' && line.byte(end) != '<' { end += 1 }
+        let name = line[3..end].clone()
+        let open = end
+        let depth: u64 = 0
+        // Past the type parameters, whose bounds may hold brackets of their own.
+        while open < line.len() && (depth > 0 || line.byte(open) != '(') {
+            if line.byte(open) == '<' { depth += 1 }
+            if line.byte(open) == '>' && line.byte(open - 1) != '-' && depth > 0 { depth -= 1 }
+            open += 1
+        }
+        let row: Vec<str> = []
+        // A parameter's own `fails E` comes before the last one, the function's.
+        let parts = line.split(" fails ")
+        let last = parts[parts.len() - 1].clone()
+        let forwards = parts.len() > 1 && last.starts_with("E")
+        if parts.len() > 1 && last.starts_with("{") {
+            for e in split_top(last[1..last.find("}") ?? last.len()]) {
+                if e.len() > 1 { row.push(last_part(e)) } else { forwards = true }
+            }
+        }
+        ix.insert(name, Sig { row: move row, forwards, ret: sig_ret(line, open) })
+    }
+}
+
+/// The full name that `name`, written under `ns`, stands for: the nearest enclosing namespace
+/// wins, then the prelude.
+fn full_name<V>(names: Map<str, V>, ns: str, name: str) -> Option<str> {
+    let scope = ns.clone()
+    while !scope.is_empty() {
+        if names.contains("$scope.$name") { return .Some("$scope.$name") }
+        scope = owner_path(scope)
+    }
+    if names.contains(name) { return .Some(name.clone()) }
+    if names.contains("std.$name") { return .Some("std.$name") }
+    .None
+}
+
+/// `Vec` for `view Vec<T>`.
+fn base_of(ty: str) -> str {
+    let t = ty.trim().clone()
+    for word in ["view ", "mut ", "move "] { if t.starts_with(word) { t = t[word.len()..t.len()].trim().clone() } }
+    t.split("<")[0].trim().clone()
+}
+
+/// The last or first type argument: `E` and `T` of `Result<T, E>`.
+fn type_arg(ty: str, last: bool) -> str {
+    let open = ty.find("<") ?? return ""
+    if !ty.trim().ends_with(">") { return "" }
+    let args = split_top(ty.trim()[open + 1..ty.trim().len() - 1])
+    if args.is_empty() { "" } else { args[if last { args.len() - 1 } else { 0 }].clone() }
+}
+
+/// What a value of type `ty` does under `?` or `??`.
+fn wrapped(ty: str) -> Outcome {
+    let base = last_part(base_of(ty))
+    if base == "Option" { .Empty }
+    else if base == "Result" { .Errors { row: [last_part(base_of(type_arg(ty, true)))] } }
+    else { .Never }
+}
+
+@derive(Eq)
+pub enum Outcome {
+    /// Fails with one of these.
+    Errors { row: Vec<str> }
+    /// Fails only as its closure does.
+    Forwards
+    /// May be `.None`.
+    Empty
+    Never
+    Unknown
+}
+
+fn outcome(sig: Sig) -> Outcome {
+    if !sig.row.is_empty() { .Errors { row: sig.row.clone() } } else if sig.forwards { .Forwards } else { wrapped(sig.ret) }
+}
+
+/// The function a method call means when its receiver's type isn't known: one, if every function
+/// of that name that fits comes to the same thing. `failing`: a `?` follows, so it can fail.
+/// `within`: the errors that may come out here, when that is known.
+fn Index.any_method(ix: Index, method: str, failing: bool, within: Vec<str>) -> Option<str> {
+    let found: Option<str> = .None
+    for name in ix.by_method.get(method) ?? [] {
+        let sig = ix.sigs.get_cloned(name) ?? continue
+        let out = outcome(sig)
+        if failing && out is .Never { continue }
+        if !within.is_empty() && out is .Errors { row } && [e.clone() for e in row if !within.contains(e)].len() > 0 { continue }
+        if found is .Some(seen) {
+            let other = ix.sigs.get_cloned(seen) ?? continue
+            if outcome(other) != out { return .None }
+        } else { found = .Some(name.clone()) }
+    }
+    found
+}
+
+fn Index.variant_count(ix: Index, name: str) -> u64 {
+    let n: u64 = 0
+    for v in ix.variants.items_view() { if v.starts_with("$name.") { n += 1 } }
+    n
+}
