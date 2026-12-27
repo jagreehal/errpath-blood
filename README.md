@@ -136,6 +136,9 @@ blood check
 blood test             # add --seeds 100 for more random functions
 ```
 
-[`AGENTS.md`](AGENTS.md) maps the source files. `vendor/bsyntax` holds the Blood compiler's parser, under
-its MIT licence. To move to a new Blood release, run `./vendor.sh vX.Y.Z` and update `toolchain` in
+[`AGENTS.md`](AGENTS.md) maps the source files. `vendor/bsyntax` holds the Blood compiler's parser. To move to a new Blood release, run `./vendor.sh vX.Y.Z` and update `toolchain` in
 `package.blood`.
+
+## Licence
+
+[Apache-2.0](LICENSE). The parser in `vendor/bsyntax` is [MIT](vendor/bsyntax/LICENSE).
