@@ -3,52 +3,164 @@ namespace errpath
 
 /// Whether `r` is, or may be, an `error`.
 fn may_be(g: Graph, r: Raised, error: str) -> bool {
-    r.error == error || (r.error == UNKNOWN && (g.row.is_empty() || g.row.contains(error)))
+    r.error == error || (r.error == UNKNOWN && (g.row.is_empty() || g.forwards || g.row.contains(error)))
 }
 
-/// The errors that leave a function, by name.
+/// The errors that leave a function, as failures or in a `Result`.
+fn Graph.leaving(g: Graph) -> Vec<Raised> {
+    let out = g.raised.clone()
+    for r in g.returned { out.push(r.clone()) }
+    out
+}
+
+/// The errors that leave a function, or that it declares, by full name.
 pub fn Graph.errors(g: Graph) -> Vec<str> {
-    let out: Vec<str> = []
-    for r in g.raised { if r.error != UNKNOWN && !out.contains(r.error) { out.push(r.error.clone()) } }
-    if out.is_empty() { g.row.clone() } else { out }
+    let out = g.row.clone()
+    for r in g.leaving() { if r.error != UNKNOWN && !out.contains(r.error) { out.push(r.error.clone()) } }
+    out
 }
 
-/// The chart of the function with this full name; None when no file has its body.
+/// The errors of `g` that `name` can mean: `E`, `a.E` or the full name.
+pub fn Graph.errors_named(g: Graph, name: str) -> Vec<str> {
+    [e.clone() for e in g.errors() if e == name || e.ends_with(".$name") || e == last_part(name)]
+}
+
+/// The chart of the function with this full name; None when no file has its body, or
+/// an implementation can replace it.
 fn chart_named(files: Vec<File>, ix: Index, name: str) -> Option<Graph> {
     for f in files {
         for found in functions(f) {
-            if found.name == name && analyse(f, ix, found) is .Some(g) { return .Some(g) }
+            if found.name == name && !found.open && analyse(f, ix, found) is .Some(g) { return .Some(g) }
         }
     }
     .None
 }
 
-/// One line for each step of `g` that lets `error` out, each followed by the steps inside the
-/// function it calls. Empty when `g` can't fail with `error`.
-pub fn trace(files: Vec<File>, ix: Index, g: Graph, error: str) -> Vec<str> {
+/// One line for each step of `g` that lets the error `name` out, each followed by the steps it comes
+/// from. Empty when no step does.
+pub fn trace(files: Vec<File>, ix: Index, g: Graph, name: str) -> Vec<str> {
+    let errors = g.errors_named(name)
+    // It declares nothing to choose from, or a closure it is given can fail with anything.
+    if errors.is_empty() && (g.forwards || g.errors().is_empty()) { errors.push(ix.error_id(g.ns, name)) }
     let lines: Vec<str> = []
-    let seen: Vec<str> = [g.name.clone()]
-    trace_into(files, ix, g, error, "  ", mut seen, mut lines)
+    for error in errors {
+        let wanted = ix.variants_of(error)
+        let t = Trace { files, ix, error }
+        let seen: Map<str, bool> = Map.new()
+        for unwraps in [false, true] { seen.insert("${part_of(ix, g.name, unwraps)} ${trail_key(g.name, wanted, [])}", true) }
+        for l in trace_into(t, g, g.leaving(), wanted, [], "  ", mut seen) { lines.push(l.clone()) }
+    }
     lines
 }
 
-fn trace_into(files: Vec<File>, ix: Index, g: Graph, error: str, indent: str, mut seen: Vec<str>, mut lines: Vec<str>) {
+@derive(Copy)
+struct Trace { files: view Vec<File>, ix: view Index, error: view str }
+
+/// A function, the variants its caller lets through and the functions it is given. They decide what
+/// its part of a trace lists.
+fn trail_key(name: str, wanted: Vec<str>, given: Vec<Callback>) -> str {
+    let out = "$name ${std.text.join(wanted, " ")}"
+    for i in 0..given.len() {
+        match given[i] {
+            .Named { name: callback } => out.push(" $i:$callback")
+            .Quiet => out.push(" $i:")
+            .Param { .. } | .Unknown => {}
+        }
+    }
+    out
+}
+
+/// The function that `c` stands for in `g`, which was given `given`.
+fn resolve_callback(g: Graph, given: Vec<Callback>, c: Callback) -> Callback {
+    let .Param { name } = c else { return c.clone() }
+    // A default was left out, or an argument wasn't recognised as a function.
+    if given.len() != g.callbacks.len() { return .Unknown }
+    for i in 0..given.len() { if g.callbacks[i] == name { return given[i].clone() } }
+    .Unknown
+}
+
+/// What a step that calls the function `name` lets out of it.
+@derive(Eq, Copy, Show)
+enum Part { All, Failures, Returned }
+
+fn part_of(ix: Index, name: str, unwraps: bool) -> Part {
+    // Without a `fails` row, one `?` takes everything.
+    let .Some(sig) = ix.sigs.get_view(name) else { return .All }
+    if sig.row.is_empty() && !sig.forwards { .All } else if unwraps { .Returned } else { .Failures }
+}
+
+/// The part of a trace inside the function `name`, or why there is none. An empty list: it can't fail
+/// with the error.
+enum Inside { Lines { lines: Vec<str> }, Listed { name: str }, NoSource { name: str } }
+
+fn inside(t: Trace, name: str, unwraps: bool, wanted: Vec<str>, given: Vec<Callback>, indent: str, mut seen: Map<str, bool>) -> Inside {
+    let part = part_of(t.ix, name, unwraps)
+    let key = "$part ${trail_key(name, wanted, given)}"
+    if seen.lookup(key) is .Some(listed) { return if listed { .Listed { name: name.clone() } } else { .Lines { lines: [] } } }
+    let .Some(g) = chart_named(t.files, t.ix, name) else { return .NoSource { name: name.clone() } }
+    seen.insert(key.clone(), true)
+    let leaving = match part { .All => g.leaving(), .Failures => g.raised.clone(), .Returned => g.returned.clone() }
+    let lines = trace_into(t, g, leaving, wanted, given, indent, mut seen)
+    // Calling itself is no source of the error.
+    let again = "  ($name is already listed)"
+    if [l.len() for l in lines if !l.ends_with(again)].is_empty() { seen.insert(move key, false); return .Lines { lines: [] } }
+    .Lines { lines }
+}
+
+/// The part of a trace inside the function passed to the call `s`, whose own body isn't there to follow.
+fn inside_callback(t: Trace, s: State, callback: Callback, wanted: Vec<str>, indent: str, mut seen: Map<str, bool>) -> Inside {
+    match callback {
+        .Named { name } => inside(t, name, false, wanted, [], indent, mut seen)
+        .Quiet => .Lines { lines: [] }
+        .Param { .. } | .Unknown => .NoSource { name: s.call.clone() }
+    }
+}
+
+/// Traces `raised`, errors in `g`. `wanted` are the variants that callers let through, empty when
+/// they aren't known. `given` are the functions passed to `g`. `seen` maps each `trail_key` to whether
+/// it has any lines.
+fn trace_into(t: Trace, g: Graph, raised: Vec<Raised>, wanted: Vec<str>, given: Vec<Callback>, indent: str, mut seen: Map<str, bool>) -> Vec<str> {
+    let lines: Vec<str> = []
     // A `defer` is drawn on each exit it runs on, so one line of source can be several steps.
     let here: Vec<str> = []
-    for r in g.raised {
-        if !may_be(g, r, error) { continue }
-        let s = g.states[r.from]
-        // A `fail` is the end of the trail, also when it passes on an error it caught.
+    let deeper = "$indent  "
+    for r in raised {
+        if !may_be(g, r, t.error) { continue }
+        let open = [v.clone() for v in (if wanted.is_empty() { r.variants } else { wanted }) if r.variants.is_empty() || r.variants.contains(v)]
+        if open.is_empty() && !wanted.is_empty() { continue }
+        let s = if r.written is .Some(w) { w } else { g.states[r.from] }
         let raises = s.key == "fail" || s.key.starts_with("fail ")
         let step = "$indent${if raises { "fail " } else { "" }}${s.note}  ${g.path}:${s.line}"
-        if here.contains(step) { continue }
-        here.push(step.clone())
-        if raises { lines.push(move step); continue }
-        if s.call.is_empty() { lines.push("$step  (function not found)"); continue }
-        if seen.contains(s.call) { lines.push("$step  (${s.call} is already listed)"); continue }
-        let .Some(inner) = chart_named(files, ix, s.call) else { lines.push("$step  (no source for ${s.call})"); continue }
-        seen.push(s.call.clone())
-        lines.push(move step)
-        trace_into(files, ix, inner, error, "$indent  ", mut seen, mut lines)
+        let once = trail_key("$step ${s.unwraps}", open, [])
+        // A call without a body is listed for its own errors and for each function passed to it.
+        let callback = resolve_callback(g, given, r.callback ?? .Unknown)
+        let via = trail_key("via $once", [], [callback.clone()])
+        if here.contains(once) || here.contains(via) { continue }
+        if raises || s.kind is .Done || !r.sources.is_empty() {
+            here.push(move once)
+            let below = trace_into(t, g, r.sources, open, given, deeper, mut seen)
+            if r.sources.is_empty() || !below.is_empty() { lines.push(move step) }
+            for l in move below { lines.push(move l) }
+            continue
+        }
+        let found = inside(t, s.call, s.unwraps, open, [resolve_callback(g, given, c) for c in s.passed], deeper, mut seen)
+        if found is .NoSource { .. } {
+            here.push(move via)
+            found = inside_callback(t, s, callback, open, deeper, mut seen)
+        } else { here.push(move once) }
+        match found {
+            .Lines { lines: below } => {
+                if below.is_empty() { continue }
+                lines.push(move step)
+                for l in below { lines.push(l.clone()) }
+            }
+            .Listed { name } => lines.push("$step  ($name is already listed)")
+            .NoSource { name } => {
+                let why = if !name.is_empty() { "no source for $name" } else if is_name(s.note) { "can't tell where it came from" } else { "function not found" }
+                let line = "$step  ($why)"
+                if !lines.contains(line) { lines.push(move line) }
+            }
+        }
     }
+    lines
 }

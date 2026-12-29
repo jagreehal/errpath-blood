@@ -2,7 +2,7 @@
 namespace errpath
 
 @derive(Copy)
-struct Cx { file: view File, ix: view Index }
+struct Cx { file: view File, ix: view Index, ns: view str }
 
 /// Source text on one line, cut to fit under a state's name.
 fn note_of(cx: Cx, id: bsyntax.SurfaceExprId) -> str { short(text_of(cx.file, cx.file.tree.exprs[id.index()].span)) }
@@ -19,7 +19,16 @@ fn is_name(s: str) -> bool {
     !s.is_empty()
 }
 
-fn text(cx: Cx, id: bsyntax.SurfaceExprId) -> str { text_of(cx.file, cx.file.tree.exprs[id.index()].span) }
+/// An expression as written; a name comes without parentheses or type arguments.
+fn text(cx: Cx, id: bsyntax.SurfaceExprId) -> str {
+    match cx.file.tree.exprs[id.index()].kind {
+        .Path { name } => name.clone()
+        .ImplicitVariant { name } => ".$name"
+        .Field { base, name } => "${text(cx, base)}.$name"
+        .Applied { base, .. } => text(cx, base)
+        _ => text_of(cx.file, cx.file.tree.exprs[id.index()].span)
+    }
+}
 
 fn line_of(f: File, offset: u64) -> u64 {
     let line: u64 = 1
@@ -38,7 +47,7 @@ fn add_step(cx: Cx, mut g: Graph, key: str, id: bsyntax.SurfaceExprId, call: str
 /// The rest of a block after `defer action`.
 fn walk_defer(cx: Cx, mut g: Graph, action: bsyntax.SurfaceExprId, body: bsyntax.SurfaceExprId, on_fail: bool, move ins: Vec<Out>) -> Vec<Out> {
     let depth = g.cleanups.len()
-    g.cleanups.push(Cleanup { id: g.next_id, action, on_fail, tries: g.tries.len() })
+    g.cleanups.push(Cleanup { id: g.next_id, action, on_fail, tries: g.tries.len(), locals: g.locals.len() })
     g.next_id += 1
     let at = walk(cx, mut g, body, move ins)
     let outs = unwind(cx, mut g, move at, depth, false, "next")
@@ -60,22 +69,24 @@ fn walk_call(cx: Cx, mut g: Graph, id: bsyntax.SurfaceExprId, sink: bool, mut dr
             let frame = catch_all(g, id)
             g.tries.push(move frame)
             at = walk(cx, mut g, id, move at)
-            dropped = joined(move dropped, taken_hits(mut g))
+            dropped = joined(move dropped, taken_hits(mut g, g.returned_tries.contains(id)))
             return at
         }
         _ => return walk(cx, mut g, id, move at)
     }
+    let callee = if callee_of(cx, g, id, false) is .Some(c) { c.name.clone() } else { "" }
     for a in args {
         if !(cx.file.tree.exprs[a.value.index()].kind is .Closure { .. }) { at = walk(cx, mut g, a.value, move at); continue }
         if sink { let frame = catch_all(g, a.value); g.tries.push(move frame) }
-        at = walk_closure(cx, mut g, label, a.value, move at)
-        if sink { dropped = joined(move dropped, taken_hits(mut g)) }
+        at = walk_closure(cx, mut g, label, callee, a.value, move at)
+        if sink { dropped = joined(move dropped, taken_hits(mut g, g.returned_tries.contains(id))) }
     }
     at
 }
 
 /// A closure is a loop: the function it is passed to decides how often it runs, if at all.
-fn walk_closure(cx: Cx, mut g: Graph, label: str, id: bsyntax.SurfaceExprId, move ins: Vec<Out>) -> Vec<Out> {
+/// `callee` is that function's full name.
+fn walk_closure(cx: Cx, mut g: Graph, label: str, callee: str, id: bsyntax.SurfaceExprId, move ins: Vec<Out>) -> Vec<Out> {
     let .Closure { params, body, .. } = cx.file.tree.exprs[id.index()].kind else { return ins }
     if ins.is_empty() { return ins }
     let states = g.states.len()
@@ -87,6 +98,7 @@ fn walk_closure(cx: Cx, mut g: Graph, label: str, id: bsyntax.SurfaceExprId, mov
         bind(mut g, p.name, move ty)
     }
     let head = g.add(.Loop, "$label closure", note_of(cx, body), ins)
+    g.states[head].call = callee.clone()
     g.closures.push(ClosureFrame { returns: [], count: 0, cleanups: g.cleanups.len() })
     let back = walk(cx, mut g, body, after(head, "runs"))
     g.connect(back, head)
@@ -102,33 +114,39 @@ fn walk_closure(cx: Cx, mut g: Graph, label: str, id: bsyntax.SurfaceExprId, mov
     after(head, "done")
 }
 
-/// The error types `fail value` may raise, as the function's own row names them.
-fn failed_types(cx: Cx, g: Graph, value: bsyntax.SurfaceExprId) -> Vec<str> {
-    let head = match cx.file.tree.exprs[value.index()].kind {
+/// What `fail value` names: `E.V` for `fail E.V { .. }`.
+fn failed_name(cx: Cx, value: bsyntax.SurfaceExprId) -> str {
+    text(cx, match cx.file.tree.exprs[value.index()].kind {
         .Construct { head, .. } => head
         .Call { callee, .. } => callee
         _ => value
-    }
-    let name = text(cx, head)
+    })
+}
+
+/// The error types `fail value` may raise, as the function's own row names them.
+fn failed_types(cx: Cx, g: Graph, value: bsyntax.SurfaceExprId) -> Vec<str> {
+    let name = failed_name(cx, value)
     if name.starts_with(".") {
         // `.Missing`: the declared error that has such a variant.
-        let owners = [r.clone() for r in g.row if cx.ix.variants.contains("$r$name")]
+        let owners = [r.clone() for r in g.row if cx.ix.variants_of(r).contains("$r$name")]
         if owners.len() == 1 { return owners }
     } else {
         // A caught `e`, or a function that builds the error.
         let ty = type_of(cx, g, value)
         if !ty.text.is_empty() {
-            let all = [last_part(base_of(t)) for t in ty.text.split(" | ")]
+            let all = [cx.ix.error_id(ty.ns, t) for t in ty.text.split(" | ")]
             // Earlier arms may have covered every variant of an error, which leaves only what the
             // function declares.
             let declared = [t.clone() for t in all if g.row.contains(t)]
             return if g.tries.is_empty() && !declared.is_empty() { declared } else { all }
         }
-        if g.row.contains(last_part(name)) { return [last_part(name)] }
-        if g.row.contains(parent_part(name)) { return [parent_part(name)] }
+        for path in [name.clone(), owner_path(name)] {
+            let id = cx.ix.error_id(cx.ns, path)
+            if g.row.contains(id) { return [id] }
+        }
     }
     if g.row.len() == 1 { return g.row.clone() }
-    if name.contains(".") && is_name(name) && !name.starts_with(".") { [last_part(name)] } else { [UNKNOWN] }
+    if name.contains(".") && is_name(name) && !name.starts_with(".") { [cx.ix.error_id(cx.ns, name)] } else { [UNKNOWN] }
 }
 
 fn joined(move a: Vec<Out>, move b: Vec<Out>) -> Vec<Out> {
@@ -193,6 +211,7 @@ fn walk_loop(cx: Cx, mut g: Graph, key: str, note: str, cond: Option<bsyntax.Sur
 /// Walks one expression. The result is the paths that carry on after it: none if it always leaves.
 fn walk(cx: Cx, mut g: Graph, id: bsyntax.SurfaceExprId, move ins: Vec<Out>) -> Vec<Out> {
     if ins.is_empty() { return ins }
+    if g.tails.contains(id) { note_result(cx, mut g, id) }
     match cx.file.tree.exprs[id.index()].kind {
         .Propagate { operand } => walk_propagate(cx, mut g, operand, move ins)
         .Fail { value } => {
@@ -201,11 +220,12 @@ fn walk(cx: Cx, mut g: Graph, id: bsyntax.SurfaceExprId, move ins: Vec<Out>) -> 
             let errors = failed_types(cx, g, value)
             let here = add_step(cx, mut g, "fail", value, "", at)
             g.notable += 1
-            for e in errors { raise(cx, mut g, here, e, e) }
+            for e in errors { raise(cx, mut g, Raised { from: here, error: e.clone(), variants: known_variants(cx, g, value, e), sources: sources_of(cx, g, value, e) }) }
             []
         }
         .Default { operand, fallback } => walk_default(cx, mut g, operand, fallback, move ins)
         .Return { value } => {
+            if g.closures.is_empty() && value is .Some(v) && !g.tails.is_empty() { g.tails.push(v) }
             let at = walk_opt(cx, mut g, value, move ins)
             if g.closures.is_empty() { leave(cx, mut g, "Success", move at); return [] }
             let top = g.closures.len() - 1
@@ -283,7 +303,11 @@ fn walk(cx: Cx, mut g: Graph, id: bsyntax.SurfaceExprId, move ins: Vec<Out>) -> 
         .TailLoop { init, body } => {
             let at = move ins
             for i in init { at = walk(cx, mut g, i.value, move at) }
-            walk_loop(cx, mut g, "loop", "", .None, body, .None, move at)
+            let locals = g.locals.len()
+            for i in init { bind(mut g, i.name, no_type()) }
+            let outs = walk_loop(cx, mut g, "loop", "", .None, body, .None, move at)
+            g.locals.truncate(locals)
+            outs
         }
         .Recur { args } => {
             let at = walk_all(cx, mut g, args, move ins)
@@ -310,8 +334,13 @@ fn walk(cx: Cx, mut g: Graph, id: bsyntax.SurfaceExprId, move ins: Vec<Out>) -> 
         .Let { name, ty, value, body } => {
             let at = walk(cx, mut g, value, move ins)
             let locals = g.locals.len()
-            let known = if ty is .Some(t) { Ty { text: text_of(cx.file, cx.file.tree.types[t.index()].span), ns: g.ns.clone() } } else { type_of(cx, g, value) }
-            bind(mut g, name, move known)
+            let known = type_of(cx, g, value)
+            if ty is .Some(t) {
+                let written = text_of(cx.file, cx.file.tree.types[t.index()].span)
+                known = Ty { variants: known_variants(cx, g, value, cx.ix.error_id(cx.ns, written)), text: written, ns: g.ns.clone(), from: known.from.clone() }
+            }
+            if known.from.is_empty() && !tries_closure(cx, g, value) && wrapped(cx.ix, known.ns, known.text) is .Errors { row } { known.from = held_errors(cx, g, value, row[0], false) }
+            bind_value(cx, mut g, name, move known)
             let outs = walk(cx, mut g, body, move at)
             g.locals.truncate(locals)
             outs
@@ -369,7 +398,7 @@ fn walk(cx: Cx, mut g: Graph, id: bsyntax.SurfaceExprId, move ins: Vec<Out>) -> 
             at
         }
         .Repeat { value, .. } | .Move { value } => walk(cx, mut g, value, move ins)
-        .Closure { .. } => walk_closure(cx, mut g, "a", id, move ins)
+        .Closure { .. } => walk_closure(cx, mut g, "a", "", id, move ins)
         .Provide { items, body } => {
             let at = move ins
             for i in items { at = walk(cx, mut g, i.value, move at) }
@@ -385,30 +414,66 @@ fn walk(cx: Cx, mut g: Graph, id: bsyntax.SurfaceExprId, move ins: Vec<Out>) -> 
     }
 }
 
-fn has_closure(cx: Cx, id: bsyntax.SurfaceExprId) -> bool {
-    match cx.file.tree.exprs[id.index()].kind {
-        .Call { args, .. } | .DotCall { args, .. } => {
-            for a in args { if cx.file.tree.exprs[a.value.index()].kind is .Closure { .. } { return true } }
-            false
-        }
-        _ => false
+/// The functions passed to a call, in order.
+fn callbacks_of(cx: Cx, g: Graph, id: bsyntax.SurfaceExprId) -> Vec<Callback> {
+    let args = match cx.file.tree.exprs[id.index()].kind {
+        .Call { args, .. } | .DotCall { args, .. } => args.clone()
+        _ => []
     }
+    let out: Vec<Callback> = []
+    for a in args {
+        let value = if cx.file.tree.exprs[a.value.index()].kind is .Move { value } { value } else { a.value }
+        if cx.file.tree.exprs[value.index()].kind is .Closure { .. } { out.push(.Quiet); continue }
+        let name = text(cx, value)
+        if !is_name(name) { continue }
+        if local_type(g, name) is .Some(ty) {
+            if !ty.text.contains("->") { continue }
+            out.push(if !ty.text.contains(" fails ") { .Quiet } else { param_callback(ty.param) })
+        } else if full_name(cx.ix.sigs, cx.ns, name) is .Some(full) { out.push(.Named { name: full }) }
+    }
+    out
+}
+
+fn param_callback(param: str) -> Callback { if param.is_empty() { .Unknown } else { .Param { name: param.clone() } } }
+
+/// How a call can fail through the functions passed to it, from their signatures.
+fn passed_failures(cx: Cx, g: Graph, id: bsyntax.SurfaceExprId) -> Vec<(str, Callback)> {
+    let callbacks = callbacks_of(cx, g, id)
+    if callbacks.is_empty() { return [(UNKNOWN.clone(), .Unknown)] }
+    let out: Vec<(str, Callback)> = []
+    for c in callbacks {
+        match c {
+            .Quiet => {}
+            .Param { .. } | .Unknown => out.push((UNKNOWN.clone(), c.clone()))
+            .Named { name } => {
+                let sig = cx.ix.sigs.get_cloned(name) ?? continue
+                for e in sig.row { out.push((cx.ix.error_id(sig.ns, e), c.clone())) }
+                if sig.forwards { out.push((UNKNOWN.clone(), c.clone())) }
+            }
+        }
+    }
+    out
 }
 
 fn walk_propagate(cx: Cx, mut g: Graph, operand: bsyntax.SurfaceExprId, move ins: Vec<Out>) -> Vec<Out> {
     let at = walk(cx, mut g, operand, move ins)
     if at.is_empty() { return at }
     let c = operand_of(cx, g, operand, true)
-    // The failures are the closure's: already drawn, or there are none.
-    if c.out is .Forwards && has_closure(cx, operand) { return at }
+    let passed = if c.forwards { passed_failures(cx, g, operand) } else { [] }
+    // Its only failures are a closure's, already drawn, or there are none.
+    if c.forwards && c.out is .Forwards && passed.is_empty() { return at }
     let here = add_step(cx, mut g, c.label, operand, c.name, at)
+    g.states[here].passed = callbacks_of(cx, g, operand)
+    g.states[here].unwraps = cx.file.tree.exprs[operand.index()].kind is .Propagate { .. }
     g.notable += 1
-    let row: Vec<str> = [UNKNOWN]
     // `?` on None returns None, which no `catch` sees.
-    let empty = c.out is .Empty || (c.out is .Unknown && g.row.is_empty() && g.tries.is_empty() && wrapped(g.ret) is .Empty)
+    let empty = c.out is .Empty || (c.out is .Unknown && g.row.is_empty() && g.tries.is_empty() && wrapped(cx.ix, cx.ns, g.ret) is .Empty)
     if empty { leave(cx, mut g, "None", after(here, "none")); return after(here, "ok") }
-    if c.out is .Errors { row: errors } { row = errors.clone() }
-    for e in row { raise(cx, mut g, here, e, e) }
+    let own: Vec<str> = if c.out is .Errors { row } { row.clone() } else if c.forwards { [] } else { [UNKNOWN] }
+    // A call to a callback fails as that callback does.
+    let callback: Option<Callback> = if c.out is .Forwards && !c.forwards { .Some(param_callback(c.param)) } else { .None }
+    for e in own { raise(cx, mut g, Raised { from: here, error: e.clone(), sources: sources_of(cx, g, operand, e), callback: callback.clone() }) }
+    for p in passed { raise(cx, mut g, Raised { from: here, error: p.0.clone(), callback: .Some(p.1.clone()) }) }
     after(here, "ok")
 }
 
@@ -418,7 +483,8 @@ fn walk_default(cx: Cx, mut g: Graph, operand: bsyntax.SurfaceExprId, fallback: 
     let c = operand_of(cx, g, operand, false)
     let note = "${note_of(cx, operand)} ?? ${note_of(cx, fallback)}"
     let events: Vec<str> = []
-    if c.out is .Errors { row } { events = row.clone() }
+    if c.out is .Errors { row } { events = [g.show(e) for e in row] }
+    if c.forwards { for p in passed_failures(cx, g, operand) { let e = g.show(p.0); if !events.contains(e) { events.push(move e) } } }
     // Its signature isn't known, so it may drop an error; a plain value would be an Option.
     if c.out is .Unknown && callee_of(cx, g, operand, false).is_some() { events = ["none or error"] }
     let outs: Vec<Out> = []
@@ -454,7 +520,7 @@ fn walk_try(cx: Cx, mut g: Graph, body: bsyntax.SurfaceExprId, arms: Vec<bsyntax
         if c.pat is .Some(p) {
             // `e => ..` holds whatever reached this arm.
             if cx.file.tree.pats[p.index()].kind is .Name { path } && c.names.is_empty() && !c.errors.contains(UNKNOWN) {
-                bind(mut g, path, Ty { text: std.text.join(c.errors, " | "), ns: g.ns.clone() })
+                bind_value(cx, mut g, path, Ty { text: std.text.join(c.errors, " | "), ns: g.ns.clone(), from: c.arrivals.clone() })
             } else { bind_pat(cx, mut g, p) }
         }
         outs = joined(move outs, walk(cx, mut g, c.body, after(here, "handled")))
@@ -466,11 +532,17 @@ fn walk_try(cx: Cx, mut g: Graph, body: bsyntax.SurfaceExprId, arms: Vec<bsyntax
 /// The error paths of one function; None for a signature with no body.
 pub fn analyse(file: File, ix: Index, found: Found) -> Option<Graph> {
     let .Fn { body, fails_row, params, ret, .. } = found.item.kind else { return .None }
-    let g = Graph { name: found.name.clone(), ns: found.ns.clone(), row: row_of(file, fails_row), forwards: forwards(file, fails_row), ret: ret_of(file, ret) }
-    for p in params { bind(mut g, p.name, Ty { text: text_of(file, file.tree.types[p.ty.index()].span), ns: found.ns.clone() }) }
+    let g = Graph { name: found.name.clone(), ns: found.ns.clone(), row: [ix.error_id(found.ns, e) for e in row_of(file, fails_row)], forwards: forwards(file, fails_row), ret: ret_of(file, ret) }
+    g.body = file.tree.exprs[body.index()].span
+    if !ix.variants_of(ix.error_id(found.ns, g.ret)).is_empty() || wrapped(ix, found.ns, g.ret) is .Errors { .. } { g.tails.push(body) }
+    for p in params {
+        let ty = Ty { text: text_of(file, file.tree.types[p.ty.index()].span), ns: found.ns.clone(), param: p.name.clone() }
+        if ty.text.contains("->") { g.callbacks.push(p.name.clone()) }
+        bind(mut g, p.name, move ty)
+    }
     g.at = "${file.path}:${line_of(file, found.item.head.to_u64())}"
     g.path = file.path.clone()
-    let outs = walk(Cx { file, ix }, mut g, body, [Out { from: START, event: "" }])
-    leave(Cx { file, ix }, mut g, "Success", move outs)
+    let outs = walk(Cx { file, ix, ns: found.ns }, mut g, body, [Out { from: START, event: "" }])
+    leave(Cx { file, ix, ns: found.ns }, mut g, "Success", move outs)
     .Some(g)
 }

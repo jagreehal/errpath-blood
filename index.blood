@@ -7,10 +7,14 @@ pub struct File { pub path: str, pub src: str, pub tree: bsyntax.Surface }
 const UNKNOWN: str = "error"
 
 /// A type as written, and the name it was written under, which decides what it resolves to.
-pub struct Ty { text: str, ns: str }
+/// `variants` are those a value can be, empty when any; `from` is where
+/// a caught error, or the error in a `Result`, came from.
+/// `param` is the parameter a function came in as.
+pub struct Ty { text: str, ns: str, variants: Vec<str> = [], from: Vec<Raised> = [], param: str = "" }
 
-/// What a call can come back with. `forwards`: it also fails as its closure argument does.
-pub struct Sig { row: Vec<str>, forwards: bool, ret: str }
+/// What a call can come back with. `row` holds its errors as written under `ns`. `forwards`: it also
+/// fails as its closure argument does.
+pub struct Sig { row: Vec<str>, ns: str, forwards: bool, ret: str }
 
 pub struct Index {
     /// By full name.
@@ -19,8 +23,12 @@ pub struct Index {
     by_method: Map<str, Vec<str>> = Map.new()
     /// `ns.Struct.field` to the field's type.
     fields: Map<str, str> = Map.new()
-    /// `Enum.Variant`, by short name.
-    variants: Set<str> = Set.new()
+    /// Structs and enums by full name, with an enum's variants.
+    types: Map<str, Vec<str>> = Map.new()
+    /// Constants, by full name.
+    consts: Set<str> = Set.new()
+    /// The variants a function can return, by its full name, for those that build an error.
+    built: Map<str, Vec<str>> = Map.new()
 }
 
 pub fn last_part(path: str) -> str {
@@ -48,12 +56,13 @@ fn type_name(f: File, id: bsyntax.SurfaceTyId) -> str {
     }
 }
 
+/// The errors in a row, as written.
 pub fn row_of(f: File, row: bsyntax.FailsRow) -> Vec<str> {
     match row {
         .None => []
-        .Declared { errors } => [type_name(f, e) for e in errors]
-        // A lone letter is a type parameter: whatever the closure argument fails with.
-        .Forwarded { errors } => [type_name(f, e) for e in errors if type_name(f, e).len() > 1]
+        .Declared { errors } => [ret_of(f, .Some(e)) for e in errors]
+        // `E` is whatever the closure argument fails with.
+        .Forwarded { errors } => [ret_of(f, .Some(e)) for e in errors if ret_of(f, .Some(e)) != "E"]
     }
 }
 
@@ -74,8 +83,14 @@ fn Index.insert(mut ix: Index, name: str, move sig: Sig) {
 
 fn join_name(ns: str, name: str) -> str { if ns.is_empty() { name.clone() } else { "$ns.$name" } }
 
-/// A function with a body, and its full name.
-pub struct Found { pub name: str, pub ns: str, pub item: bsyntax.SurfaceItem }
+/// The full name of what is declared as `name` in `ns`. `std.os.Errno` in `std.sys` is already full.
+fn declared_name(ns: str, name: str) -> str {
+    if name.contains(".") && name.split(".")[0] == ns.split(".")[0] { name.clone() } else { join_name(ns, name) }
+}
+
+/// A function with a body, and its full name. `open`: a trait or service member, whose body an
+/// implementation can replace.
+pub struct Found { pub name: str, pub ns: str, pub item: bsyntax.SurfaceItem, pub open: bool = false }
 
 fn owner_of(f: File, item: bsyntax.SurfaceItem) -> str {
     match item.kind {
@@ -96,13 +111,13 @@ pub fn functions(f: File) -> Vec<Found> {
     let out: Vec<Found> = []
     for item in f.tree.items {
         if item.kind is .Fn { .. } | .Sig { .. } {
-            out.push(Found { name: join_name(item.ns, item.name), ns: item.ns.clone(), item: item.clone() })
+            out.push(Found { name: declared_name(item.ns, item.name), ns: item.ns.clone(), item: item.clone() })
         }
-        let owner = join_name(item.ns, owner_of(f, item))
+        let owner = declared_name(item.ns, owner_of(f, item))
         for id in members_of(item) {
             let m = f.tree.members[id.index()]
             if m.kind is .Fn { .. } | .Sig { .. } {
-                out.push(Found { name: "$owner.${m.name}", ns: item.ns.clone(), item: m.clone() })
+                out.push(Found { name: "$owner.${m.name}", ns: item.ns.clone(), item: m.clone(), open: item.kind is .Trait { .. } | .Service { .. } })
             }
         }
     }
@@ -112,15 +127,25 @@ pub fn functions(f: File) -> Vec<Found> {
 pub fn Index.add_file(mut ix: Index, f: File) {
     for found in functions(f) {
         match found.item.kind {
-            .Fn { fails_row, ret, .. } | .Sig { fails_row, ret, .. } => ix.insert(found.name, Sig { row: row_of(f, fails_row), forwards: forwards(f, fails_row), ret: ret_of(f, ret) })
+            .Fn { fails_row, ret, .. } | .Sig { fails_row, ret, .. } => ix.insert(found.name, Sig { row: row_of(f, fails_row), ns: found.ns.clone(), forwards: forwards(f, fails_row), ret: ret_of(f, ret) })
             _ => {}
         }
     }
     for item in f.tree.items {
-        if item.kind is .Enum { variants } { for v in variants { let _ = ix.variants.insert("${last_part(item.name)}.${v.name}") } }
+        let full = declared_name(item.ns, item.name)
+        if item.kind is .Enum { variants } { ix.add_type(full, [v.name.clone() for v in variants]) }
+        if item.kind is .Struct { .. } { ix.add_type(full, []) }
+        if item.kind is .Const { .. } { let _ = ix.consts.insert(full.clone()) }
         let .Struct { fields } = item.kind else { continue }
-        for field in fields { ix.fields.insert("${join_name(item.ns, item.name)}.${field.name}", ret_of(f, .Some(field.ty))) }
+        for field in fields { ix.fields.insert("$full.${field.name}", ret_of(f, .Some(field.ty))) }
     }
+}
+
+fn Index.add_type(mut ix: Index, name: str, variants: Vec<str>) {
+    let all = ix.types.get_cloned(name) ?? []
+    for v in variants { if !all.contains(v) { all.push(v.clone()) } }
+    all.sort()
+    ix.types.insert(name.clone(), move all)
 }
 
 fn before(s: str, sep: str) -> str {
@@ -166,6 +191,8 @@ fn sig_ret(line: str, open: u64) -> str {
 /// `struct Name { field: T, .. }` a line.
 pub fn Index.add_sigs(mut ix: Index, text: str) {
     for line in text.lines() {
+        for word in ["struct ", "enum "] { if line.starts_with(word) { ix.add_type(before(before(line[word.len()..line.len()], " "), "<"), []) } }
+        if line.starts_with("const ") { let _ = ix.consts.insert(before(line[6..line.len()], ":")) }
         if line.starts_with("struct ") && line.contains(" { ") {
             let name = before(before(line[7..line.len()], " "), "<")
             let body = line[(line.find(" { ") ?? 0) + 3..line.len()].trim().clone()
@@ -195,10 +222,10 @@ pub fn Index.add_sigs(mut ix: Index, text: str) {
         let forwards = parts.len() > 1 && last.starts_with("E")
         if parts.len() > 1 && last.starts_with("{") {
             for e in split_top(last[1..last.find("}") ?? last.len()]) {
-                if e.len() > 1 { row.push(last_part(e)) } else { forwards = true }
+                if e != "E" { row.push(e.clone()) } else { forwards = true }
             }
         }
-        ix.insert(name, Sig { row: move row, forwards, ret: sig_ret(line, open) })
+        ix.insert(name, Sig { row: move row, ns: name.clone(), forwards, ret: sig_ret(line, open) })
     }
 }
 
@@ -231,10 +258,10 @@ fn type_arg(ty: str, last: bool) -> str {
 }
 
 /// What a value of type `ty` does under `?` or `??`.
-fn wrapped(ty: str) -> Outcome {
+fn wrapped(ix: Index, ns: str, ty: str) -> Outcome {
     let base = last_part(base_of(ty))
     if base == "Option" { .Empty }
-    else if base == "Result" { .Errors { row: [last_part(base_of(type_arg(ty, true)))] } }
+    else if base == "Result" { .Errors { row: [ix.error_id(ns, type_arg(ty, true))] } }
     else { .Never }
 }
 
@@ -250,8 +277,8 @@ pub enum Outcome {
     Unknown
 }
 
-fn outcome(sig: Sig) -> Outcome {
-    if !sig.row.is_empty() { .Errors { row: sig.row.clone() } } else if sig.forwards { .Forwards } else { wrapped(sig.ret) }
+fn outcome(ix: Index, sig: Sig) -> Outcome {
+    if !sig.row.is_empty() { .Errors { row: [ix.error_id(sig.ns, e) for e in sig.row] } } else if sig.forwards { .Forwards } else { wrapped(ix, sig.ns, sig.ret) }
 }
 
 /// The function a method call means when its receiver's type isn't known: one, if every function
@@ -261,19 +288,40 @@ fn Index.any_method(ix: Index, method: str, failing: bool, within: Vec<str>) -> 
     let found: Option<str> = .None
     for name in ix.by_method.get(method) ?? [] {
         let sig = ix.sigs.get_cloned(name) ?? continue
-        let out = outcome(sig)
+        let out = outcome(ix, sig)
         if failing && out is .Never { continue }
         if !within.is_empty() && out is .Errors { row } && [e.clone() for e in row if !within.contains(e)].len() > 0 { continue }
         if found is .Some(seen) {
             let other = ix.sigs.get_cloned(seen) ?? continue
-            if outcome(other) != out { return .None }
+            if outcome(ix, other) != out { return .None }
         } else { found = .Some(name.clone()) }
     }
     found
 }
 
-fn Index.variant_count(ix: Index, name: str) -> u64 {
-    let n: u64 = 0
-    for v in ix.variants.items_view() { if v.starts_with("$name.") { n += 1 } }
-    n
+/// What tells an error apart: the full name of the type `written` means under `ns`, or its last part
+/// when errpath hasn't seen that type.
+fn Index.error_id(ix: Index, ns: str, written: str) -> str {
+    let name = base_of(written)
+    full_name(ix.types, ns, name) ?? last_part(name)
+}
+
+/// An enum's variants, as `E.V` with its full name; empty when they aren't known.
+fn Index.variants_of(ix: Index, id: str) -> Vec<str> { ["$id.$v" for v in ix.types.get_cloned(id) ?? []] }
+
+/// The variant that `name` spells under `ns`, with its enum's full name. None when a constant could
+/// be what it starts with, as in `config.E.V`.
+fn Index.variant_named(ix: Index, ns: str, name: str) -> Option<str> {
+    let scope = ns.clone()
+    while true {
+        let part = name.clone()
+        while !part.is_empty() {
+            if ix.consts.contains(join_name(scope, part)) { return .None }
+            part = owner_path(part)
+        }
+        if scope.is_empty() { break }
+        scope = owner_path(scope)
+    }
+    let variant = "${ix.error_id(ns, owner_path(name))}.${last_part(name)}"
+    if ix.variants_of(owner_path(variant)).contains(variant) { .Some(variant) } else { .None }
 }

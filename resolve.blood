@@ -2,9 +2,80 @@
 namespace errpath
 
 /// A call's function. `name` is its full name and `ret` its result type, each empty when unknown.
-struct Callee { label: str, name: str = "", ret: Ty, out: Outcome }
+/// `forwards`: it also fails as its closure argument does. `param` is set when it is a parameter.
+struct Callee { label: str, name: str = "", ret: Ty, out: Outcome, forwards: bool = false, param: str = "" }
 
 fn no_type() -> Ty { Ty { text: "", ns: "" } }
+
+/// The type alone, for a place that may hold another value of it.
+fn plain(ty: Ty) -> Ty { Ty { text: ty.text.clone(), ns: ty.ns.clone() } }
+
+/// `E`, known to be `E.V`, when `name` spells a variant; a local's field `b.V` doesn't.
+fn variant_type(cx: Cx, g: Graph, name: str) -> Ty {
+    if !is_name(name) || local_type(g, name.split(".")[0]).is_some() { return no_type() }
+    let .Some(variant) = cx.ix.variant_named(cx.ns, name) else { return no_type() }
+    Ty { text: owner_path(name), ns: cx.ns.to_owned(), variants: [variant] }
+}
+
+/// The variants of `error` that a value can be; empty when any.
+fn known_variants(cx: Cx, g: Graph, id: bsyntax.SurfaceExprId, error: str) -> Vec<str> {
+    let name = failed_name(cx, id)
+    if name.starts_with(".") { return if cx.ix.variants_of(error).contains("$error$name") { ["$error$name"] } else { [] } }
+    let ty = type_of(cx, g, id)
+    let out: Vec<str> = []
+    if ty.from.is_empty() {
+        for v in ty.variants { if !v.starts_with("$error.") { return [] }
+            out.push(v.clone()) }
+        return out
+    }
+    for r in ty.from {
+        if r.error != error { continue }
+        if r.variants.is_empty() { return [] }
+        for v in r.variants { if !out.contains(v) { out.push(v.clone()) } }
+    }
+    out.sort()
+    out
+}
+
+/// The local a place belongs to: `e` for `e.at[0]`; empty for none.
+fn root_of(cx: Cx, id: bsyntax.SurfaceExprId) -> str {
+    match cx.file.tree.exprs[id.index()].kind {
+        .Path { name } => name.split(".")[0].clone()
+        .Field { base, .. } | .Index { base, .. } | .ByteSlice { base, .. } => root_of(cx, base)
+        .DotCall { recv, .. } => root_of(cx, recv)
+        _ => ""
+    }
+}
+
+/// Whether the function may give the local `name` a new value anywhere: it assigns to it, passes it
+/// as `mut` or calls a method on it.
+fn may_change(cx: Cx, g: Graph, name: str) -> bool {
+    for x in cx.file.tree.exprs {
+        if x.span.lo < g.body.lo || x.span.hi > g.body.hi { continue }
+        let hit = match x.kind {
+            .Assign { place, .. } => root_of(cx, place) == name
+            .Call { args, .. } => any_mut(cx, args, name)
+            .DotCall { recv, member, args, .. } => any_mut(cx, args, name) || (member != "clone" && root_of(cx, recv) == name)
+            .Provide { items, .. } => any_mut(cx, items, name)
+            .For { access, start, .. } => access is .Mut && root_of(cx, start) == name
+            .Comprehension { access, source, .. } => access is .Mut && root_of(cx, source) == name
+            _ => false
+        }
+        if hit { return true }
+    }
+    false
+}
+
+fn any_mut(cx: Cx, args: Vec<bsyntax.SurfaceArg>, name: str) -> bool {
+    for a in args { if a.binder is .Mut && root_of(cx, a.value) == name { return true } }
+    false
+}
+
+/// Binds a local to a value whose variants may be known.
+fn bind_value(cx: Cx, mut g: Graph, name: str, move ty: Ty) {
+    if (ty.variants.len() > 0 || ty.from.len() > 0) && may_change(cx, g, name) { ty = plain(ty) }
+    bind(mut g, name, move ty)
+}
 
 /// A local's type, or None when the name isn't a local.
 fn local_type(g: Graph, name: str) -> Option<Ty> {
@@ -35,32 +106,45 @@ fn type_of(cx: Cx, g: Graph, id: bsyntax.SurfaceExprId) -> Ty {
     match cx.file.tree.exprs[id.index()].kind {
         .Path { name } => {
             let parts = name.split(".")
-            let .Some(first) = local_type(g, parts[0]) else { return no_type() }
+            let .Some(first) = local_type(g, parts[0]) else { return variant_type(cx, g, name) }
             let ty = first
             for i in 1..parts.len() { ty = field_type(cx, ty, parts[i]) }
             ty
         }
-        .Field { base, name } => field_type(cx, type_of(cx, g, base), name)
+        .Field { base, name } => {
+            let ty = field_type(cx, type_of(cx, g, base), name)
+            if ty.text.is_empty() { variant_type(cx, g, text(cx, id)) } else { ty }
+        }
         .Index { base, .. } => item_type(type_of(cx, g, base))
         // `E.Missing { .. }` is an `E`.
         .Construct { head, .. } => {
             let name = base_of(text(cx, head))
-            if cx.ix.variants.contains("${parent_part(name)}.${last_part(name)}") { Ty { text: owner_path(name), ns: g.ns.clone() } }
+            let variant = variant_type(cx, g, name)
+            if !variant.text.is_empty() { variant }
             else if name.starts_with(".") { no_type() }
             else { Ty { text: name, ns: g.ns.clone() } }
         }
         .List { .. } | .Comprehension { .. } => Ty { text: "Vec<_>", ns: "" }
         .Format { .. } => Ty { text: "str", ns: "" }
         .Move { value } => type_of(cx, g, value)
-        .Propagate { operand } | .Default { operand, .. } => {
+        .Default { operand, .. } => {
             let ty = type_of(cx, g, operand)
-            if wrapped(ty.text) is .Never { ty } else { Ty { text: type_arg(ty.text, false), ns: ty.ns.clone() } }
+            if keeps_wrapper(cx, g, operand) || wrapped(cx.ix, ty.ns, ty.text) is .Never { plain(ty) } else { Ty { text: type_arg(ty.text, false), ns: ty.ns.clone() } }
+        }
+        .Propagate { operand } => {
+            let ty = type_of(cx, g, operand)
+            if keeps_wrapper(cx, g, operand) || wrapped(cx.ix, ty.ns, ty.text) is .Never { ty } else { Ty { text: type_arg(ty.text, false), ns: ty.ns.clone() } }
         }
         .TryResult { operand } => {
             let .Some(c) = callee_of(cx, g, operand, true) else { return no_type() }
             if c.out is .Errors { row } && row.len() == 1 { Ty { text: "Result<_, ${row[0]}>", ns: "" } } else { no_type() }
         }
-        .DotCall { recv, member, .. } if member == "clone" || member == "to_owned" => type_of(cx, g, recv)
+        // `clone` is reserved, so it is always a copy. A type may have its own `to_owned`.
+        .DotCall { recv, member, .. } if member == "clone" => type_of(cx, g, recv)
+        .DotCall { recv, member, .. } if member == "to_owned" => {
+            if callee_of(cx, g, id, false) is .Some(c) && !c.name.is_empty() { c.ret.clone() } else { plain(type_of(cx, g, recv)) }
+        }
+        .Call { callee, .. } if !variant_type(cx, g, base_of(text(cx, callee))).text.is_empty() => variant_type(cx, g, base_of(text(cx, callee)))
         .Call { .. } | .DotCall { .. } => if callee_of(cx, g, id, false) is .Some(c) { c.ret.clone() } else { no_type() }
         _ => no_type()
     }
@@ -74,7 +158,7 @@ fn callee_of(cx: Cx, g: Graph, id: bsyntax.SurfaceExprId, failing: bool) -> Opti
             if local_type(g, name) is .Some(ty) {
                 // A closure parameter: `A -> B fails E`.
                 let out: Outcome = if ty.text.contains(" fails ") { .Forwards } else if ty.text.contains("->") { .Never } else { .Unknown }
-                return .Some(Callee { label: name, ret: no_type(), out })
+                return .Some(Callee { label: name, ret: no_type(), out, param: ty.param.clone() })
             }
             .Some(known(cx, last_part(name), full_name(cx.ix.sigs, g.ns, name)))
         }
@@ -101,7 +185,15 @@ fn known(cx: Cx, label: str, name: Option<str>) -> Callee {
     let .Some(sig) = cx.ix.sigs.get_cloned(full) else { return Callee { label: label.clone(), ret: no_type(), out: .Unknown } }
     // `Self` is the type the method belongs to.
     let ret = if last_part(base_of(sig.ret)) == "Self" { Ty { text: owner_path(full), ns: "" } } else { Ty { text: sig.ret.clone(), ns: full.clone() } }
-    Callee { label: label.clone(), name: full.clone(), ret, out: outcome(sig) }
+    ret.variants = cx.ix.built.get_cloned(full) ?? []
+    Callee { label: label.clone(), name: full.clone(), ret, out: outcome(cx.ix, sig), forwards: sig.forwards }
+}
+
+/// Whether `?` takes a call's own failures and leaves the Option or Result it returns.
+fn keeps_wrapper(cx: Cx, g: Graph, id: bsyntax.SurfaceExprId) -> bool {
+    let .Some(c) = callee_of(cx, g, id, true) else { return false }
+    let .Some(sig) = cx.ix.sigs.get_cloned(c.name) else { return false }
+    sig.forwards || !sig.row.is_empty()
 }
 
 /// What `?` or `??` acts on: a call, or a value holding an Option or Result.
@@ -109,7 +201,9 @@ fn operand_of(cx: Cx, g: Graph, id: bsyntax.SurfaceExprId, failing: bool) -> Cal
     if callee_of(cx, g, id, failing) is .Some(c) { return c }
     let ty = type_of(cx, g, id)
     let name = text(cx, id)
-    Callee { label: if is_name(name) { last_part(name) } else { "?" }, ret: no_type(), out: if ty.text.is_empty() { .Unknown } else { wrapped(ty.text) } }
+    // `(f()?)?`: the second `?` is on the Result that `f` returns.
+    let from = if cx.file.tree.exprs[id.index()].kind is .Propagate { operand } && callee_of(cx, g, operand, true) is .Some(c) { c.name.clone() } else { "" }
+    Callee { name: from, label: if is_name(name) { last_part(name) } else { "?" }, ret: no_type(), out: if ty.text.is_empty() { .Unknown } else { wrapped(cx.ix, ty.ns, ty.text) } }
 }
 
 fn bind(mut g: Graph, name: str, move ty: Ty) { g.locals.push((name.clone(), move ty)) }

@@ -74,23 +74,32 @@ pub fn page(graphs: Vec<Graph>) -> str {
     out
 }
 
-fn run(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } fails { std.sys.IoError } {
-    let html = false
-    let error = ""
-    let words: Vec<str> = []
-    let valid = true
+/// `error` is the one to trace, empty for none.
+struct Args { words: Vec<str> = [], html: bool = false, error: str = "" }
+
+/// None when the arguments don't fit the usage.
+fn parse_args(args: Vec<str>) -> Option<Args> {
+    let out = Args {}
     let i: u64 = 0
     while i < args.len() {
-        if args[i] == "--html" { html = true }
-        else if args[i] == "--trace" && i + 1 < args.len() { i += 1; error = last_part(args[i]) }
-        else if args[i].starts_with("--") { valid = false }
-        else { words.push(args[i].clone()) }
+        if args[i] == "--html" && !out.html { out.html = true }
+        else if args[i] == "--trace" && out.error.is_empty() && i + 1 < args.len() {
+            i += 1
+            out.error = args[i].clone()
+            if last_part(out.error).is_empty() || args[i].starts_with("--") { return .None }
+        }
+        else if args[i].starts_with("--") { return .None }
+        else { out.words.push(args[i].clone()) }
         i += 1
     }
-    if !valid || words.is_empty() || words.len() > 2 || (!error.is_empty() && (html || words.len() != 2)) {
-        std.sys.Stdio.eprintln(USAGE)
-        return 2
-    }
+    let count = out.words.len()
+    if count == 0 || count > 2 || (!out.error.is_empty() && (out.html || count != 2)) { return .None }
+    .Some(out)
+}
+
+fn run(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } fails { std.sys.IoError } {
+    let .Some(parsed) = parse_args(args) else { std.sys.Stdio.eprintln(USAGE); return 2 }
+    let Args { words, html, error } = parsed
     let ix = Index {}
     let skill = std.path.join(std.sys.Env.var("HOME") ?? "", ".blood/default/share/skill")
     for name in ["pkg.sig", "std.sig"] {
@@ -117,8 +126,13 @@ fn run(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } fa
         files.push(move f)
     }
 
+    let own = files.len()
+    for f in move project { files.push(move f) }
+    ix.learn(files)
+
     let graphs: Vec<Graph> = []
-    for f in files {
+    for i in 0..own {
+        let f = files[i]
         for found in functions(f) {
             if words.len() == 2 && found.name != words[1] && !found.name.ends_with(".${words[1]}") { continue }
             if analyse(f, ix, found) is .Some(g) {
@@ -139,11 +153,11 @@ fn run(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } fa
         return 1
     }
     if !error.is_empty() {
-        for f in move project { files.push(move f) }
         let lines = trace(files, ix, graphs[0], error)
         if lines.is_empty() {
             let errors = graphs[0].errors()
-            std.sys.Stdio.eprintln("errpath: ${graphs[0].name} can't fail with $error. Its errors: ${if errors.is_empty() { "none" } else { std.text.join(errors, ", ") }}")
+            if !graphs[0].errors_named(error).is_empty() { std.sys.Stdio.eprintln("errpath: no `fail` found that lets $error out of ${graphs[0].name}"); return 1 }
+            std.sys.Stdio.eprintln("errpath: ${graphs[0].name} can't fail with $error. Its errors: ${if errors.is_empty() { "none" } else { std.text.join([last_part(e) for e in errors], ", ") }}")
             return 1
         }
         std.sys.Stdio.write_out("${graphs[0].name}  ${graphs[0].at}\n${std.text.join(lines, "\n")}\n")?

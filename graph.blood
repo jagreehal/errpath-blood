@@ -6,27 +6,42 @@ namespace errpath
 pub enum Kind { Step, Branch, Loop, Handled, Cleanup, Failed, Done }
 
 /// `line` is where a step is written. `call` is the full name of the function it calls, empty when
-/// errpath can't tell.
-pub struct State { pub key: str, pub kind: Kind, pub note: str, pub line: u64 = 0, pub call: str = "" }
+/// errpath can't tell. `passed` are the functions it passes to that one, in order.
+/// `unwraps`: that call's own failures are already taken, and this step takes the Result it returned.
+pub struct State { pub key: str, pub kind: Kind, pub note: str, pub line: u64 = 0, pub call: str = "", pub passed: Vec<Callback> = [], unwraps: bool = false }
 pub struct Edge { pub from: u64, pub event: str, pub to: u64 }
 /// An edge whose target isn't known yet.
 pub struct Out { from: u64, event: str }
 
 /// A catch arm: `names` are the errors it takes (`E.V` for one variant of `E`), empty for any.
-/// `guarded`: it may still let them by.
-struct Catch { label: str, names: Vec<str>, guarded: bool, body: bsyntax.SurfaceExprId, pat: Option<bsyntax.SurfacePatId>, errors: Vec<str>, hits: Vec<Out> }
+/// `guarded`: it may still let them by. `arrivals` are what an arm for any error takes.
+struct Catch { label: str, names: Vec<str>, guarded: bool, body: bsyntax.SurfaceExprId, pat: Option<bsyntax.SurfacePatId>, errors: Vec<str>, hits: Vec<Out>, arrivals: Vec<Raised> = [] }
 /// `cleanups` in each frame is how many were pending outside it: leaving to it runs the rest.
 struct TryFrame { catches: Vec<Catch>, pass_on: bool, cleanups: u64 }
 struct LoopFrame { head: u64, breaks: Vec<Out>, cleanups: u64 }
 /// The closure being walked: `return` leaves it, not the function.
 struct ClosureFrame { returns: Vec<Out>, count: u64, cleanups: u64 }
-/// A pending `defer` or `errdefer`, and how many tries were open where it was written.
+/// A pending `defer` or `errdefer`, and how many tries and locals there were where it was written.
 @derive(Copy)
-struct Cleanup { id: u64, action: bsyntax.SurfaceExprId, on_fail: bool, tries: u64 }
+struct Cleanup { id: u64, action: bsyntax.SurfaceExprId, on_fail: bool, tries: u64, locals: u64 }
 /// A cleanup already drawn for one way out, so other paths to that way out can share it.
 struct Drawn { id: u64, dest: str, state: u64 }
-/// An error that leaves the function, and the step it comes from.
-struct Raised { from: u64, error: str }
+/// An error on its way out, and the step it comes from. `variants` are those it can be, as `E.V`,
+/// empty when any. `sources` are where it was before, for a local that holds it.
+/// `callback` is the function passed to the step that fails with it, None for the step's own.
+/// `written` is where it is, for one returned as a value, which has no step.
+struct Raised { from: u64, error: str, variants: Vec<str> = [], sources: Vec<Raised> = [], callback: Option<Callback> = .None, written: Option<State> = .None }
+
+/// A function passed to a call.
+pub enum Callback {
+    /// By its full name.
+    Named { name: str }
+    /// A parameter of the function that makes the call.
+    Param { name: str }
+    /// It has no failures to follow: it can't fail, or it is a closure, drawn where it is written.
+    Quiet
+    Unknown
+}
 
 pub struct Graph {
     pub name: str
@@ -37,11 +52,23 @@ pub struct Graph {
     pub edges: Vec<Edge> = []
     pub first: u64 = 0
     raised: Vec<Raised> = []
+    /// What a function with a `Result` may return as `.Err`.
+    returned: Vec<Raised> = []
+    /// The operands of the `try`s it returns.
+    returned_tries: Vec<bsyntax.SurfaceExprId> = []
+    /// The errors that `show` labels by their last part.
+    shown: Vec<str> = []
+    body: bsyntax.TextSpan = bsyntax.TextSpan { lo: 0, hi: 0 }
+    /// The expressions whose value the function returns, and the variants each can be.
+    tails: Vec<bsyntax.SurfaceExprId> = []
+    results: Vec<Vec<str>> = []
     ns: str
     /// The function's own `fails` row.
     row: Vec<str> = []
     /// Whether that row passes on a closure's failures.
     forwards: bool = false
+    /// Its parameters that are functions, in order.
+    callbacks: Vec<str> = []
     /// Its result, as written.
     ret: str = ""
     /// Local names and their types, innermost last; an empty type is unknown.
@@ -94,6 +121,18 @@ fn Graph.add(mut g: Graph, kind: Kind, key: str, note: str, outs: Vec<Out>) -> u
     g.states.push(State { key: unique, kind, note: note.clone() })
     g.connect(outs, id)
     id
+}
+
+/// An error's label: its last part, or for a second error with that name, its full name. That has
+/// no dots, which would make it a path in a statechart.
+fn Graph.show(mut g: Graph, id: str) -> str {
+    let short = last_part(id)
+    for s in g.shown {
+        if s == id { return short }
+        if last_part(s) == short { return id.replace(".", "/") }
+    }
+    g.shown.push(id.clone())
+    short
 }
 
 /// The functions its steps call, by full name, in order.

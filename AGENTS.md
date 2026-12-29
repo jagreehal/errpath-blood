@@ -12,6 +12,7 @@ errpath is a Blood command-line tool. It reads Blood source and prints each func
 | `resolve.blood` | Types of expressions, and the function a call names |
 | `patterns.blood` | What `catch` arms take and bind |
 | `walk.blood` | Walks a function body and builds its chart |
+| `returns.blood` | The errors in a returned `Result`, and the variants a function can return |
 | `exits.blood` | Failures, returns and the cleanups they run |
 | `graph.blood` | The chart, and its JSON |
 | `trace.blood` | Follows an error through calls, for `--trace` |

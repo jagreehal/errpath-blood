@@ -2,46 +2,50 @@
 namespace errpath
 
 /// The name for an error nothing names: outside a `try` it must be one the function declares.
-fn own_error(g: Graph) -> str {
+fn own_error(cx: Cx, mut g: Graph) -> str {
     if g.row.len() > 3 { "one of ${g.row.len()} errors" }
-    else if !g.row.is_empty() { std.text.join(g.row, " or ") }
+    else if !g.row.is_empty() { let row = g.row.clone(); std.text.join([g.show(e) for e in row], " or ") }
     else if g.forwards { "closure's error" }
-    else if wrapped(g.ret) is .Errors { row } { std.text.join(row, " or ") }
+    else if wrapped(cx.ix, cx.ns, g.ret) is .Errors { row } { std.text.join([g.show(e) for e in row], " or ") }
     else { UNKNOWN }
 }
 
 /// Sends a failure to the innermost catch arm that takes it, else out of the function.
-fn raise(cx: Cx, mut g: Graph, from: u64, event: str, error: str) {
+fn raise(cx: Cx, mut g: Graph, move r: Raised) {
+    let error = r.error.clone()
+    let event = g.show(error)
+    // The variants it can still be; empty when they aren't known.
+    let left = if r.variants.is_empty() { cx.ix.variants_of(error) } else { r.variants.clone() }
     let t = g.tries.len()
     while t > 0 {
         t -= 1
         let hit = false
-        let caught: Vec<str> = []
         for a in 0..g.tries[t].catches.len() {
             let any = g.tries[t].catches[a].names.is_empty()
-            let whole = g.tries[t].catches[a].names.contains(error)
+            let named = g.tries[t].catches[a].names.contains(error)
+            let some = [n.clone() for n in g.tries[t].catches[a].names if if left.is_empty() { n.starts_with("$error.") } else { left.contains(n) }]
             // An unnamed error could be any of the arms' errors.
-            let variants = [n.clone() for n in g.tries[t].catches[a].names if n.starts_with("$error.")]
-            let some = error == UNKNOWN || !variants.is_empty()
-            if !any && !whole && !some { continue }
-            let failed = if any || whole { after(from, event) } else { after(from, g.tries[t].catches[a].label) }
+            if !any && !named && some.is_empty() && error != UNKNOWN { continue }
+            let failed = if any || named { after(r.from, event) } else { after(r.from, g.tries[t].catches[a].label) }
             let depth = g.tries[t].cleanups
             let outs = unwind(cx, mut g, move failed, depth, true, "catch $t $a")
             for o in move outs { g.tries[t].catches[a].hits.push(move o) }
             if !g.tries[t].catches[a].errors.contains(error) { g.tries[t].catches[a].errors.push(error.clone()) }
+            if any { g.tries[t].catches[a].arrivals.push(Raised { from: r.from, error: error.clone(), variants: left.clone(), sources: r.sources.clone(), callback: r.callback.clone() }) }
             hit = true
             if g.tries[t].catches[a].guarded { continue }
-            if any || whole { return }
-            for v in variants { if !caught.contains(v) { caught.push(v.clone()) } }
+            if any || named { return }
+            if left.is_empty() { continue }
+            left = [v.clone() for v in left if !some.contains(v)]
             // Every variant has its arm, so none is left for the later ones.
-            if !caught.is_empty() && caught.len() == cx.ix.variant_count(error) { return }
+            if left.is_empty() { return }
         }
         // The checker makes the arms cover every error unless a last `_ => ?` passes it on.
         if hit && !g.tries[t].pass_on { return }
     }
-    g.raised.push(Raised { from, error: error.clone() })
-    let name = if error == UNKNOWN { own_error(g) } else { error.clone() }
-    let outs = unwind(cx, mut g, after(from, if event == UNKNOWN { name.clone() } else { event.clone() }), 0, true, "fail $name")
+    let name = if error == UNKNOWN { own_error(cx, mut g) } else { event.clone() }
+    let outs = unwind(cx, mut g, after(r.from, name), 0, true, "fail $name")
+    g.raised.push(Raised { from: r.from, error, variants: move left, sources: r.sources.clone(), callback: r.callback.clone() })
     g.finish(.Failed, name, outs)
 }
 
@@ -70,10 +74,11 @@ fn catch_all(g: Graph, body: bsyntax.SurfaceExprId) -> TryFrame {
     TryFrame { catches: [Catch { label: "", names: [], guarded: false, body, pat: .None, errors: [], hits: [] }], pass_on: false, cleanups: g.cleanups.len() }
 }
 
-/// The failures the innermost `catch_all` took.
-fn taken_hits(mut g: Graph) -> Vec<Out> {
+/// The failures the innermost `catch_all` took. `returned`: the function returns them as a value.
+fn taken_hits(mut g: Graph, returned: bool) -> Vec<Out> {
     let frame = g.tries.pop() ?? return []
     let out: Vec<Out> = []
+    if returned { for c in frame.catches { for r in c.arrivals { g.returned.push(r.clone()) } } }
     for c in frame.catches { for o in c.hits { out.push(Out { from: o.from, event: o.event.clone() }) } }
     out
 }
@@ -91,10 +96,15 @@ fn run_cleanup(cx: Cx, mut g: Graph, c: Cleanup, failing: bool, dest: str, move 
     // Tries opened after the `defer` are already left.
     let held: Vec<TryFrame> = []
     while g.tries.len() > c.tries { held.push(g.tries.pop() ?? break) }
+    // So are locals declared since, which could share a name with one the cleanup uses.
+    let hidden: Vec<(str, Ty)> = []
+    while g.locals.len() > c.locals { hidden.push(g.locals.pop() ?? break) }
     // While failing, the first failure wins, so the cleanup's own goes nowhere.
     if failing { let frame = catch_all(g, c.action); g.tries.push(move frame) }
     let outs = walk(cx, mut g, c.action, after(state, "done"))
-    if failing { outs = joined(move outs, taken_hits(mut g)) }
+    if failing { outs = joined(move outs, taken_hits(mut g, false)) }
+    g.locals.truncate(c.locals)
+    while !hidden.is_empty() { g.locals.push(hidden.pop() ?? break) }
     while !held.is_empty() { g.tries.push(held.pop() ?? break) }
     outs
 }

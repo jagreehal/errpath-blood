@@ -6,8 +6,8 @@ fn pat_text(cx: Cx, id: bsyntax.SurfacePatId) -> str { short(text_of(cx.file, cx
 /// The error names a catch pattern takes; empty when it takes any.
 fn pat_names(cx: Cx, id: bsyntax.SurfacePatId) -> Vec<str> {
     match cx.file.tree.pats[id.index()].kind {
-        .Name { path } => if path.contains(".") || (!path.is_empty() && std.text.is_ascii_upper(path.byte(0))) { error_names(path) } else { [] }
-        .Variant { path, .. } => error_names(path)
+        .Name { path } => if path.contains(".") || (!path.is_empty() && std.text.is_ascii_upper(path.byte(0))) { error_names(cx, path) } else { [] }
+        .Variant { path, .. } => error_names(cx, path)
         .Or { alts } => {
             let all: Vec<str> = []
             for a in alts { for n in pat_names(cx, a) { all.push(n.clone()) } }
@@ -17,10 +17,14 @@ fn pat_names(cx: Cx, id: bsyntax.SurfacePatId) -> Vec<str> {
     }
 }
 
-/// `IoError` for `std.sys.IoError`; `LoadError.Missing`, only some of a type, for a variant.
-fn error_names(path: str) -> Vec<str> {
-    let parent = parent_part(path)
-    if !parent.is_empty() && std.text.is_ascii_upper(parent.byte(0)) { ["$parent.${last_part(path)}"] } else { [last_part(path)] }
+/// The error a path names; with its variant, only some of a type, for `LoadError.Missing`.
+fn error_names(cx: Cx, path: str) -> Vec<str> {
+    let owner = owner_path(path)
+    let seen = full_name(cx.ix.types, cx.ns, owner).is_some()
+    // Without its declaration, a capital tells a type from a namespace.
+    let is_type = seen || (!owner.is_empty() && std.text.is_ascii_upper(last_part(owner).byte(0)))
+    if full_name(cx.ix.types, cx.ns, path).is_none() && is_type { ["${cx.ix.error_id(cx.ns, owner)}.${last_part(path)}"] }
+    else { [cx.ix.error_id(cx.ns, path)] }
 }
 
 /// Whether a pattern looks inside the error, as `IoError { kind: .NotFound, .. }` does, so that

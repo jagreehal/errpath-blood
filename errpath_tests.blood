@@ -8,10 +8,12 @@ fn edges_of(g: Graph) -> str { std.text.join(["${g.states[e.from].key} -${e.even
 
 /// The edges of the function `name` in `src`.
 fn paths(src: str, name: str) -> str fails { bsyntax.Rejected, NotFound } {
-    let f = File { path: "t.blood", src: src.clone(), tree: bsyntax.parse(src)? }
+    let files: Vec<File> = [File { path: "t.blood", src: src.clone(), tree: bsyntax.parse(src)? }]
+    let f = files[0]
     let ix = Index {}
     ix.add_file(f)
     ix.add_sigs("fn std.num.parse_u64(s: str) -> u64 fails { std.Malformed, std.Overflow }\nfn std.Map.lookup<K, V>(m: Map<K, V>, k: K) -> Option<V>\n")
+    ix.learn(files)
     for found in functions(f) {
         if found.name == "t.$name" && analyse(f, ix, found) is .Some(g) {
             return edges_of(g)
@@ -204,11 +206,14 @@ test "a method after ? takes its errors from the functions that can fail" {
 
 /// The trace of `error` from the function `name` in `src`.
 fn trail(src: str, name: str, error: str) -> str fails { bsyntax.Rejected, NotFound } {
-    let f = File { path: "t.blood", src: src.clone(), tree: bsyntax.parse(src)? }
+    let files: Vec<File> = [File { path: "t.blood", src: src.clone(), tree: bsyntax.parse(src)? }]
+    let f = files[0]
     let ix = Index {}
     ix.add_file(f)
+    ix.add_sigs("fn std.BitSet.for_each_set(s: std.BitSet, f: u64 -> () fails E) fails E\n")
+    ix.learn(files)
     for found in functions(f) {
-        if found.name == "t.$name" && analyse(f, ix, found) is .Some(g) { return std.text.join(trace([f], ix, g, error), "\n") }
+        if found.name == "t.$name" && analyse(f, ix, found) is .Some(g) { return std.text.join(trace(files, ix, g, error), "\n") }
     }
     fail NotFound {}
 }
@@ -225,6 +230,263 @@ test "a trace stops at recursion and at calls it can't open" {
     assert got == "  f()  t.blood:3  (t.f is already listed)\n  x.unheard()  t.blood:4  (function not found)"
 }
 
+test "a trace omits variants caught by the caller" {
+    let src = "namespace t\nenum E { X, Y }\nfn low(x: bool) -> u64 fails { E } {\n  if x { fail E.X }\n  fail E.Y\n}\nfn top(x: bool) -> u64 fails { E } {\n  try { low(x)? } catch { E.X => 0, _ => ? }\n}"
+    assert trail(src, "top", "E")? == "  low(x)  t.blood:8\n    fail E.Y  t.blood:5"
+}
+
+test "a trace omits caught variants of lowercase enum names" {
+    let src = "namespace t\nenum trouble { X, Y }\nfn low() -> u64 fails { trouble } { fail trouble.X }\nfn top() -> u64 fails { trouble } {\n  try { low()? } catch { trouble.X => 0, _ => ? }\n}"
+    assert trail(src, "top", "trouble")? == ""
+}
+
+test "a function that forwards a closure's failures can have its own" {
+    let src = "namespace t\nstruct A {}\nstruct B {}\nfn b(n: u64) -> u64 fails { B } { fail B {} }\nfn each(f: u64 -> u64 fails E) -> u64 fails { E, A } {\n  if f(1)? > 1 { fail A {} }\n  1\n}\nfn top() -> u64 fails { A, B } { each() { x => b(x)? }? }\nfn named() -> u64 fails { A, B } { each(b)? }"
+    assert trail(src, "top", "A")? == "  each() { x => b(x)? }  t.blood:9\n    fail A {}  t.blood:6"
+    assert trail(src, "top", "B")? == "  b(x)  t.blood:9\n    fail B {}  t.blood:4"
+    assert trail(src, "named", "A")? == "  each(b)  t.blood:10\n    fail A {}  t.blood:6"
+    assert trail(src, "named", "B")? == "  each(b)  t.blood:10\n    f(1)  t.blood:6\n      fail B {}  t.blood:4"
+}
+
+test "a trace omits unrelated errors at calls with an infallible callback" {
+    let src = "namespace t\nstruct A {}\nstruct B {}\nfn good(n: u64) -> u64 { n }\nfn b() -> u64 fails { B } { fail B {} }\nfn each(f: u64 -> u64 fails E) -> u64 fails { E, A } {\n  if f(1)? > 1 { fail A {} }\n  1\n}\nfn top() -> u64 fails { A, B } {\n  each(good)?\n  b()?\n}"
+    assert trail(src, "top", "B")? == "  b()  t.blood:12\n    fail B {}  t.blood:5"
+}
+
+test "a call fails as the functions passed to it can" {
+    let src = "namespace t\nstruct A {}\nstruct B {}\nfn good(n: u64) -> u64 { n }\nfn a(n: u64) -> u64 fails { A } { fail A {} }\nfn b(n: u64) -> u64 fails { B } { fail B {} }\nfn each(f: u64 -> u64 fails E) -> u64 fails { E, A } {\n  if f(1)? > 1 { fail A {} }\n  1\n}\nfn pure(f: u64 -> u64 fails E) -> u64 fails E { f(1)? }\nfn two(f: u64 -> u64 fails E, g: u64 -> u64 fails E) -> u64 fails E { f(1)? + g(1)? }\nfn outer(f: u64 -> u64 fails E) -> u64 fails { E, A } { each(f)? }\nfn t1() -> u64 fails { A } { each(good)? }\nfn t2() -> u64 fails { A } { each(a)? }\nfn t3() -> u64 { pure(good) }\nfn t4() -> u64 fails { B } { pure(b)? }\nfn t5() -> u64 { pure(b) ?? 0 }\nfn t6() -> u64 fails { A, B } { two(b) { x => a(x)? }? }\nfn t7() -> u64 fails { A } { outer(good)? }\nfn t8() -> u64 fails { A, B } { outer(b)? }\nfn t9() -> u64 fails { A } { try { outer(b)? } catch { B { .. } => 0, _ => ? } }"
+    assert paths(src, "t1")? == "each -A-> A\neach -ok-> Success"
+    assert paths(src, "t3")? == ""
+    assert paths(src, "t4")? == "pure -B-> B\npure -ok-> Success"
+    assert paths(src, "t5")? == "pure -ok-> Success\npure -B-> Success"
+    assert paths(src, "t6")? == "two closure -runs-> a\na -A-> A\na -ok-> two closure\ntwo closure -done-> two\ntwo -B-> B\ntwo -ok-> Success"
+    assert paths(src, "t9")? == "outer -A-> A\nouter -B-> catch B\nouter -ok-> Success\ncatch B -handled-> Success"
+    assert trail(src, "t1", "A")? == "  each(good)  t.blood:14\n    fail A {}  t.blood:8"
+    assert trail(src, "t2", "A")? == "  each(a)  t.blood:15\n    f(1)  t.blood:8\n      fail A {}  t.blood:5\n    fail A {}  t.blood:8"
+    assert trail(src, "t7", "A")? == "  outer(good)  t.blood:20\n    each(f)  t.blood:13\n      fail A {}  t.blood:8"
+    assert trail(src, "t8", "B")? == "  outer(b)  t.blood:21\n    each(f)  t.blood:13\n      f(1)  t.blood:8\n        fail B {}  t.blood:6"
+    assert trail(src, "outer", "A")? == "  each(f)  t.blood:13\n    f(1)  t.blood:8  (function not found)\n    fail A {}  t.blood:8"
+}
+
+test "a trace includes the propagation of a returned Err" {
+    let src = "namespace t\nstruct B {}\nfn low() -> Result<u64, B> { .Err(B {}) }\nfn top() -> u64 fails { B } { low()? }"
+    let got = trail(src, "top", "B")?
+    assert got.starts_with("  low()  t.blood:4")
+}
+
+test "a trace does not treat a handled Result as a call failure" {
+    let src = "namespace t\nstruct B {}\nfn low() -> Result<u64, B> fails { B } { .Err(B {}) }\nfn top() -> u64 fails { B } {\n  let r = low()?\n  match r { .Ok(n) => n, .Err(_) => 0 }\n}"
+    assert trail(src, "top", "B")? == ""
+}
+
+test "a trace follows errors returned in a Result" {
+    let src = "namespace t\nstruct A {}\nstruct B {}\nenum E { X, Y }\nfn low() -> Result<u64, B> { .Err(B {}) }\nfn f(n: u64) -> u64 fails { B } { fail B {} }\nfn each(g: u64 -> u64 fails E) -> u64 fails E { g(1)? }\nfn good() -> Result<u64, B> { .Ok(1) }\nfn bad(y: bool) -> Result<u64, E> {\n  if y { return .Err(E.Y) }\n  .Err(.X)\n}\nfn m1() -> Result<u64, B> { low() }\nfn m2() -> Result<u64, B> {\n  let n = low()?\n  .Ok(n)\n}\nfn m3(n: u64) -> Result<u64, B> {\n  if n > 1 { return .Err(B {}) }\n  let r = low()\n  r\n}\nfn m4() -> Result<u64, B> { Result.Err(B {}) }\nfn m5() -> Result<u64, B> { try { .Ok(f(1)?) } catch { e => .Err(e) } }\nfn m6(n: u64) -> Result<u64, B> { match n { 0 => .Ok(1), 1 => low(), _ => .Err(B {}) } }\nfn m7() -> Result<u64, B> { try f(1) }\nfn m8() -> Result<u64, B> { try {\n  let n = f(1)?\n  n + 1\n} }\nfn m9() -> Result<u64, B> { try each(f) }\nfn m10() -> Result<u64, B> { try each({ x => f(x)? }) }\nfn m11() -> Result<u64, B> fails { A } {\n  if low() is .Ok(_) { fail A {} }\n  low()\n}\nfn m12() -> Result<u64, E> { bad(true) }\nfn t1() -> u64 fails { B } { m1()? }\nfn t2() -> u64 fails { B } { m2()? }\nfn t3() -> u64 fails { B } { m3(1)? }\nfn t4() -> u64 fails { B } { m4()? }\nfn t5() -> u64 fails { B } { m5()? }\nfn t6() -> u64 fails { B } { m6(1)? }\nfn t7() -> u64 fails { B } { m7()? }\nfn t8() -> u64 fails { B } { m8()? }\nfn t9() -> u64 fails { B } { m9()? }\nfn t10() -> u64 fails { B } { m10()? }\nfn t11() -> u64 fails { A, B } { (m11()?)? }\nfn t12() -> u64 fails { E } { try { m12()? } catch { E.X => 0, _ => ? } }\nfn t13() -> u64 fails { B } { good()? }"
+    assert trail(src, "t1", "B")? == "  m1()  t.blood:38\n    low()  t.blood:13\n      .Err(B {})  t.blood:5"
+    assert trail(src, "t2", "B")? == "  m2()  t.blood:39\n    low()  t.blood:15\n      .Err(B {})  t.blood:5"
+    assert trail(src, "t3", "B")? == "  m3(1)  t.blood:40\n    .Err(B {})  t.blood:19\n    r  t.blood:21\n      low()  t.blood:20\n        .Err(B {})  t.blood:5"
+    assert trail(src, "t4", "B")? == "  m4()  t.blood:41\n    Result.Err(B {})  t.blood:23"
+    assert trail(src, "t5", "B")? == "  m5()  t.blood:42\n    .Err(e)  t.blood:24\n      f(1)  t.blood:24\n        fail B {}  t.blood:6"
+    assert trail(src, "t6", "B")? == "  m6(1)  t.blood:43\n    low()  t.blood:25\n      .Err(B {})  t.blood:5\n    .Err(B {})  t.blood:25"
+    assert trail(src, "t7", "B")? == "  m7()  t.blood:44\n    f(1)  t.blood:26\n      fail B {}  t.blood:6"
+    assert trail(src, "t8", "B")? == "  m8()  t.blood:45\n    f(1)  t.blood:28\n      fail B {}  t.blood:6"
+    assert trail(src, "t9", "B")? == "  m9()  t.blood:46\n    each(f)  t.blood:31\n      g(1)  t.blood:7\n        fail B {}  t.blood:6"
+    assert trail(src, "t10", "B")? == "  m10()  t.blood:47\n    f(x)  t.blood:32\n      fail B {}  t.blood:6"
+    assert trail(src, "t11", "A")? == "  m11()  t.blood:48\n    fail A {}  t.blood:34"
+    assert trail(src, "t11", "B")? == "  (m11()?)  t.blood:48\n    low()  t.blood:35\n      .Err(B {})  t.blood:5"
+    assert trail(src, "t12", "E")? == "  m12()  t.blood:49\n    bad(true)  t.blood:37\n      .Err(E.Y)  t.blood:10"
+    assert trail(src, "t13", "B")? == ""
+    assert trail(src, "low", "B")? == "  .Err(B {})  t.blood:5"
+    assert trail(src, "good", "B")? == ""
+}
+
+test "a trace tells a call's own failures from the Result it returns" {
+    let src = "namespace t\nstruct A {}\nstruct B {}\nfn low(n: u64) -> Result<u64, B> fails { B } {\n  if n > 1 { fail B {} }\n  .Err(B {})\n}\nfn value(n: u64) -> Result<u64, B> fails { A } {\n  if n > 1 { fail A {} }\n  .Err(B {})\n}\nfn only(n: u64) -> Result<u64, B> fails { B } { .Err(B {}) }\nfn both(n: u64) -> Result<u64, B> fails { B } { low(n)? }\nfn plain(n: u64) -> Result<u64, B> { low(n) ?? .Ok(1) }\nfn each(f: u64 -> u64 fails E) -> Result<u64, B> fails E {\n  if f(1)? > 1 { return .Err(B {}) }\n  .Ok(1)\n}\nfn cb(n: u64) -> u64 fails { B } { fail B {} }\nfn again(n: u64) -> Result<u64, B> fails { B } {\n  if n > 3 { return again(n - 1)? }\n  low(n)?\n}\nfn t1() -> u64 fails { B } { match low(1)? { .Ok(n) => n, .Err(_) => 0 } }\nfn t2() -> u64 fails { B } { (low(1)?)? }\nfn t3() -> u64 fails { B } { match only(1)? { .Ok(n) => n, .Err(_) => 0 } }\nfn t4() -> u64 fails { B } { (both(1)?)? }\nfn t5() -> u64 fails { B } { plain(1)? }\nfn t6() -> u64 fails { A, B } { (value(1)?)? }\nfn t7() -> u64 fails { B } { (each(cb)?)? }\nfn t8() -> u64 fails { B } { match each(cb)? { .Ok(n) => n, .Err(_) => 0 } }\nfn t9() -> u64 fails { B } { (again(5)?)? }\nfn t10() -> u64 fails { B } {\n  let r = low(1)?\n  r?\n}\nfn t11() -> u64 fails { B } { match both(1)? { .Ok(n) => n, .Err(_) => 0 } }"
+    assert trail(src, "t1", "B")? == "  low(1)  t.blood:24\n    fail B {}  t.blood:5"
+    assert trail(src, "t2", "B")? == "  low(1)  t.blood:25\n    fail B {}  t.blood:5\n  (low(1)?)  t.blood:25\n    .Err(B {})  t.blood:6"
+    assert trail(src, "t3", "B")? == ""
+    assert trail(src, "t4", "B")? == "  both(1)  t.blood:27\n    low(n)  t.blood:13\n      fail B {}  t.blood:5\n  (both(1)?)  t.blood:27\n    low(n)  t.blood:13\n      .Err(B {})  t.blood:6"
+    assert trail(src, "t5", "B")? == "  plain(1)  t.blood:28\n    low(n)  t.blood:14\n      .Err(B {})  t.blood:6"
+    assert trail(src, "t6", "A")? == "  value(1)  t.blood:29\n    fail A {}  t.blood:9"
+    assert trail(src, "t6", "B")? == "  (value(1)?)  t.blood:29\n    .Err(B {})  t.blood:10"
+    assert trail(src, "t7", "B")? == "  each(cb)  t.blood:30\n    f(1)  t.blood:16\n      fail B {}  t.blood:19\n  (each(cb)?)  t.blood:30\n    .Err(B {})  t.blood:16"
+    assert trail(src, "t8", "B")? == "  each(cb)  t.blood:31\n    f(1)  t.blood:16\n      fail B {}  t.blood:19"
+    assert trail(src, "t9", "B")? == "  again(5)  t.blood:32\n    again(n - 1)  t.blood:21  (t.again is already listed)\n    low(n)  t.blood:22\n      fail B {}  t.blood:5\n  (again(5)?)  t.blood:32\n    again(n - 1)  t.blood:21  (t.again is already listed)\n    low(n)  t.blood:22\n      .Err(B {})  t.blood:6"
+    assert trail(src, "t10", "B")? == "  low(1)  t.blood:34\n    fail B {}  t.blood:5\n  r  t.blood:35\n    low(1)  t.blood:34\n      .Err(B {})  t.blood:6"
+    assert trail(src, "t11", "B")? == "  both(1)  t.blood:37\n    low(n)  t.blood:13\n      fail B {}  t.blood:5"
+    assert trail(src, "low", "B")? == "  fail B {}  t.blood:5\n  .Err(B {})  t.blood:6"
+    assert trail(src, "both", "B")? == "  low(n)  t.blood:13\n    fail B {}  t.blood:5\n  low(n)  t.blood:13\n    .Err(B {})  t.blood:6"
+}
+
+test "a trace follows a Result kept in a local" {
+    let src = "namespace t\nstruct A {}\nstruct B {}\nenum E { X, Y }\nfn low(n: u64) -> Result<u64, B> { .Err(B {}) }\nfn mixed(n: u64) -> Result<u64, B> fails { B } {\n  if n > 1 { fail B {} }\n  .Err(B {})\n}\nfn f(n: u64) -> u64 fails { B } { fail B {} }\nfn bad() -> Result<u64, E> { .Err(E.X) }\nfn t1() -> u64 fails { B } {\n  let r = low(1)\n  r?\n}\nfn t2() -> u64 fails { B } {\n  let r = mixed(1)?\n  r?\n}\nfn t3() -> u64 fails { B } {\n  let r = try f(1)\n  r?\n}\nfn m4() -> Result<u64, B> {\n  let r = low(1)\n  let s = r\n  s\n}\nfn t4() -> u64 fails { B } { m4()? }\nfn t5(c: bool) -> u64 fails { B } {\n  let r: Result<u64, B> = .Ok(1)\n  if c { r = low(1) }\n  r?\n}\nfn t6() -> u64 fails { E } {\n  let r = bad()\n  try { r? } catch { E.X => 0, _ => ? }\n}\nfn t7(r: Result<u64, B>) -> u64 fails { B } { r? }\nfn t9() -> u64 fails { B } {\n  let r: Result<u64, B> = .Ok(1)\n  r?\n}\nfn each(g: u64 -> u64 fails E) -> u64 fails E { g(1)? }\nfn t10() -> u64 fails { B } {\n  let r = try each({ x => f(x)? })\n  r?\n}\nfn t11() -> u64 fails { B } {\n  let r = try each(f)\n  r?\n}\nfn t12() -> u64 fails { B } {\n  let r = try { f(1)? }\n  r?\n}"
+    assert trail(src, "t1", "B")? == "  r  t.blood:14\n    low(1)  t.blood:13\n      .Err(B {})  t.blood:5"
+    assert trail(src, "t2", "B")? == "  mixed(1)  t.blood:17\n    fail B {}  t.blood:7\n  r  t.blood:18\n    mixed(1)  t.blood:17\n      .Err(B {})  t.blood:8"
+    assert trail(src, "t3", "B")? == "  r  t.blood:22\n    f(1)  t.blood:21\n      fail B {}  t.blood:10"
+    assert trail(src, "t4", "B")? == "  m4()  t.blood:29\n    s  t.blood:27\n      low(1)  t.blood:25\n        .Err(B {})  t.blood:5"
+    assert trail(src, "t5", "B")? == "  r  t.blood:33  (can't tell where it came from)"
+    assert trail(src, "t6", "E")? == ""
+    assert trail(src, "t7", "B")? == "  r  t.blood:39  (can't tell where it came from)"
+    assert trail(src, "t10", "B")? == "  r  t.blood:47  (can't tell where it came from)"
+    assert trail(src, "t11", "B")? == "  r  t.blood:51  (can't tell where it came from)"
+    assert trail(src, "t12", "B")? == "  r  t.blood:55  (can't tell where it came from)"
+}
+
+test "a trace follows a named callback into its body" {
+    let src = "namespace t\nstruct A {}\nstruct B {}\nstruct P {}\nenum E { X, Y }\nfn a(n: u64) -> u64 fails { A } { fail A {} }\nfn b(n: u64) -> u64 fails { B } { fail B {} }\nfn c(n: u64) -> () fails { B } { fail B {} }\nfn deep(n: u64) -> u64 fails { B } { b(n)? }\nfn x(n: u64) -> u64 fails { E } { fail E.X }\nfn two(n: u64, f: u64 -> u64 fails E, g: u64 -> u64 fails E) -> u64 fails E {\n  let one = f(n)?\n  one + g(n)?\n}\nfn P.run(p: P, f: u64 -> u64 fails E) -> u64 fails E { f(1)? }\nfn wrap(f: u64 -> u64 fails E) -> u64 fails E { two(1, { y => f(y)? }, { y => y })? }\nfn swap(f: u64 -> u64 fails E, g: u64 -> u64 fails E) -> u64 fails E { two(1, g, f)? }\nfn again(n: u64, f: u64 -> u64 fails E) -> u64 fails E { if n > 0 { again(n - 1, f)? } else { f(n)? } }\nfn t1() -> u64 fails { A, B } { two(1, a, b)? }\nfn t2() -> u64 fails { B } { two(1, deep) { y => y }? }\nfn t3(p: P) -> u64 fails { B } { p.run(b)? }\nfn t4() -> u64 fails { A, B } { swap(a, b)? }\nfn t5() -> u64 fails { B } { again(3, b)? }\nfn t6() -> u64 fails { E } { try { again(3, x)? } catch { E.X => 0, _ => ? } }\nfn t8() -> u64 fails { B } { two(1, b, b)? }\nfn t9() -> u64 fails { B } { wrap(b)? }\nfn t10(s: std.BitSet) -> () fails { B } { s.for_each_set(c)? }"
+    assert trail(src, "t1", "A")? == "  two(1, a, b)  t.blood:19\n    f(n)  t.blood:12\n      fail A {}  t.blood:6"
+    assert trail(src, "t1", "B")? == "  two(1, a, b)  t.blood:19\n    g(n)  t.blood:13\n      fail B {}  t.blood:7"
+    assert trail(src, "t2", "B")? == "  two(1, deep) { y => y }  t.blood:20\n    f(n)  t.blood:12\n      b(n)  t.blood:9\n        fail B {}  t.blood:7"
+    assert trail(src, "t3", "B")? == "  p.run(b)  t.blood:21\n    f(1)  t.blood:15\n      fail B {}  t.blood:7"
+    assert trail(src, "t4", "A")? == "  swap(a, b)  t.blood:22\n    two(1, g, f)  t.blood:17\n      g(n)  t.blood:13\n        fail A {}  t.blood:6"
+    assert trail(src, "t5", "B")? == "  again(3, b)  t.blood:23\n    again(n - 1, f)  t.blood:18  (t.again is already listed)\n    f(n)  t.blood:18\n      fail B {}  t.blood:7"
+    assert trail(src, "t6", "E")? == ""
+    assert trail(src, "t8", "B")? == "  two(1, b, b)  t.blood:25\n    f(n)  t.blood:12\n      fail B {}  t.blood:7\n    g(n)  t.blood:13  (t.b is already listed)"
+    assert trail(src, "t9", "B")? == "  wrap(b)  t.blood:26\n    f(y)  t.blood:16\n      fail B {}  t.blood:7"
+    assert trail(src, "t10", "B")? == "  s.for_each_set(c)  t.blood:27\n    fail B {}  t.blood:8"
+    assert trail(src, "two", "B")? == "  f(n)  t.blood:12  (function not found)\n  g(n)  t.blood:13  (function not found)"
+}
+
+test "a trace started at a forwarding function includes callback failures" {
+    let src = "namespace t\nstruct A {}\nstruct B {}\nfn each(f: u64 -> u64 fails E) -> u64 fails { E, A } {\n  if f(1)? > 1 { fail A {} }\n  1\n}"
+    assert trail(src, "each", "B")? == "  f(1)  t.blood:5  (function not found)"
+    let nested = "$src\nfn outer(f: u64 -> u64 fails E) -> u64 fails { E, A } { each(f)? }\nfn plain() -> u64 fails { A } { fail A {} }"
+    assert trail(nested, "outer", "B")?.contains("  each(f)  ") && trail(nested, "outer", "B")?.contains("    f(1)  t.blood:5  (function not found)")
+    assert trail(nested, "plain", "B")? == ""
+}
+
+test "a trace omits caught variants inside parentheses" {
+    let src = "namespace t\nenum E { X, Y }\nfn low() -> u64 fails { E } { fail (E.X) }\nfn top() -> u64 fails { E } {\n  try { low()? } catch { E.X => 0, _ => ? }\n}"
+    assert trail(src, "top", "E")? == ""
+    for value in ["((E.X))", "(.X)", "((E).X)", "(t.E.X)"] { assert trail(src.replace("(E.X)", value), "top", "E")? == "" }
+    assert trail(src.replace("(E.X)", "(E.Y)"), "top", "E")? == "  low()  t.blood:5\n    fail (E.Y)  t.blood:3"
+}
+
+test "a field name does not determine the variant of a failure" {
+    let src = "namespace t\nenum E { X, Y }\nstruct Box { X: E }\nfn low(b: Box) -> u64 fails { E } { fail b.X }\nfn top() -> u64 fails { E } {\n  try { low(Box { X: E.Y })? } catch { E.X => 0, _ => ? }\n}"
+    assert trail(src, "top", "E")? == "  low(Box { X: E.Y })  t.blood:6\n    fail b.X  t.blood:4"
+}
+
+test "a constant field path does not determine the variant of a failure" {
+    let src = "namespace t\nenum E { X, Y }\nstruct Inner { X: E }\nstruct Outer { E: Inner }\nconst config: Outer = Outer { E: Inner { X: E.Y } }\nfn low() -> u64 fails { E } { fail config.E.X }\nfn top() -> u64 fails { E } {\n  try { low()? } catch { E.X => 0, _ => ? }\n}"
+    assert trail(src, "top", "E")? == "  low()  t.blood:8\n    fail config.E.X  t.blood:6"
+}
+
+test "a trace tells same-named errors and constants apart" {
+    let outer = "namespace t.low\nstruct Box { X: t.E }\nconst E: Box = Box { X: t.E.Y }\npub fn go() -> u64 fails { t.E } { fail E.X }\nnamespace t\npub enum E { X, Y }\nfn top() -> u64 fails { E } { try { t.low.go()? } catch { E.X => 0, _ => ? } }"
+    assert trail(outer, "top", "E")? == "  t.low.go()  t.blood:7\n    fail E.X  t.blood:4"
+    assert trail(outer.replace("struct Box { X: t.E }\nconst E: Box = Box { X: t.E.Y }", "struct E {}\nconst E.X: t.E = t.E.Y"), "top", "E")? == "  t.low.go()  t.blood:7\n    fail E.X  t.blood:4"
+    let two = "namespace t.a\npub enum E { X, Y }\nnamespace t.b\npub enum E { X, Y }\nnamespace t\nfn low(c: bool) -> u64 fails { a.E, t.b.E } { if c { fail a.E.X }\n fail t.b.E.X }\nfn top(c: bool) -> u64 fails { t.a.E, t.b.E } { try { low(c)? } catch { t.a.E.X => 0, _ => ? } }"
+    assert trail(two, "top", "E")? == "  low(c)  t.blood:8\n    fail t.b.E.X  t.blood:7"
+    assert trail(two, "top", "a.E")? == "" && !trail(two, "top", "t.b.E")?.is_empty()
+    let structs = two.replace("enum E { X, Y }", "struct E {}").replace("E.X =>", "E { .. } =>").replace("E.X", "E {}")
+    assert trail(structs, "top", "E")? == "  low(c)  t.blood:8\n    fail t.b.E {}  t.blood:7"
+    assert paths(structs, "top")? == "low -t/b/E-> t/b/E\nlow -E-> catch E\nlow -ok-> Success\ncatch E -handled-> Success"
+    // A declared name may repeat its namespace.
+    assert paths("namespace t\npub struct t.E {}\npub fn t.low() fails { E } { fail t.E {} }\nfn top() fails { t.E } { try { low()? } catch { E { .. } => () } }", "top")? == "low -E-> catch E\nlow -ok-> Success\ncatch E -handled-> Success"
+    // A namespace is no constant.
+    assert trail("namespace t.a\npub enum E { X, Y }\nnamespace t\nfn low() -> u64 fails { t.a.E } { fail a.E.X }\nfn top() -> u64 fails { t.a.E } { try { low()? } catch { a.E.X => 0, _ => ? } }", "top", "E")? == ""
+}
+
+test "a custom to_owned method can change the error variant" {
+    let src = "namespace t\nenum E { X, Y }\nfn E.to_owned(e: E) -> E { E.Y }\nfn low() -> u64 fails { E } { fail E.X.to_owned() }\nfn top() -> u64 fails { E } {\n  try { low()? } catch { E.X => 0, _ => ? }\n}"
+    assert trail(src, "top", "E")? == "  low()  t.blood:6\n    fail E.X.to_owned()  t.blood:4"
+    // A copy stays what it was, and so does a method that returns `E.X`.
+    assert trail(src.replace("E.X.to_owned()", "E.X.clone()"), "top", "E")? == ""
+    assert trail(src.replace("{ E.Y }", "{ E.X }"), "top", "E")? == ""
+    assert paths("${FNS}struct Q {}\nstruct P {}\nfn P.go(p: P) fails { A } {}\nfn Q.go(q: Q) fails { B } {}\nfn f(q: view Q) fails { A, B } { q.to_owned().go()? }", "f")? == "go -B-> B\ngo -ok-> Success"
+}
+
+test "a failure with a known variant goes to the arm that takes it" {
+    let f = "fn f() -> u64 fails { E, B } "
+    let want = "fail -E-> E"
+    assert paths("${FNS}$f{ try { fail E.Y } catch { E.X => fail B {}, _ => ? } }", "f")? == want
+    assert paths("${FNS}$f{ try { fail (.Y) } catch { E.X => fail B {}, _ => ? } }", "f")? == want
+    assert paths("${FNS}$f{ try { fail E.Y } catch { E.X => fail B {}, E.Y => 1 } }", "f")? == "fail -Y-> catch Y\ncatch Y -handled-> Success"
+    assert trail("${FNS}$f{ try { fail E.Y } catch { E.X => fail B {}, _ => ? } }", "f", "B")? == ""
+}
+
+/// `low` fails as `body` does, and `top` catches `E.X` from it.
+fn from_low(body: str) -> str fails { bsyntax.Rejected, NotFound } {
+    trail("namespace t\nenum E { X, Y }\nstruct Box { X: E, e: E }\nfn top(c: bool, b: Box) -> u64 fails { E } { try { low(c, b)? } catch { E.X => 0, _ => ? } }\nfn low(c: bool, b: Box) -> u64 fails { E } {\n$body\n}\nfn x() -> E { .X }\nfn y(c: bool) -> E { let e = E.Y\n if c { return e }\n e }\nfn both(c: bool) -> E { if c { x() } else { E.Y } }\nfn field(b: Box) -> E { b.X }\nfn or(b: Option<E>) -> E { b ?? E.X }\nfn caught() -> E { try { fail E.X } catch { e => e } }\nfn set(mut e: E) { e = E.Y }\ntrait Make { fn made(m: Self) -> E { E.X } }\nimpl Make for Box { fn made(b: Box) -> E { E.Y } }\nfn E.flip(mut e: E) { e = E.Y }\nconst BAD: E = E.Y\nfn run(f: () -> ()) { f() }\n", "top", "E")?
+}
+
+test "a trace leaves out an error that can only be a caught variant" {
+    for body in [
+        "fail x()",
+        "let e = E.X\n fail e",
+        "let e: E = .X\n fail e",
+        "let e = x()\n let d = e\n fail d",
+        "fail caught()",
+        "try { fail E.X } catch { e => fail e }",
+        "fail E.X",
+    ] { std.test.assert_eq(body, from_low(body)?, "") }
+}
+
+test "a trace keeps an error that could be another variant" {
+    for body in [
+        "fail y(c)",
+        "fail both(c)",
+        "fail field(b)",
+        "fail or(.None)",
+        "fail b.X",
+        "let e = E.X\n e = E.Y\n fail e",
+        "let e = E.X\n set(mut e)\n fail e",
+        "let e = E.X\n if c { e = b.X }\n fail e",
+        "let e = E.X\n loop (e: E = E.Y) { fail e }",
+        "let e = E.X\n if b.e is .Y && c { fail b.e }\n fail E.Y",
+        "let e = E.X\n match b.X { e => fail e }",
+        "fail Make.made(b)",
+        "fail unknown()",
+        "let E = b\n fail E.X",
+        "let e = E.X\n e.flip()\n fail e",
+        "let e = E.X\n run() { => e = E.Y }\n fail e",
+        "let e = E.X\n let _ = std.mem.replace(mut e, E.Y)\n fail e",
+        "try { fail E.X } catch { e => { e = E.Y\n fail e } }",
+        "try { fail field(b) } catch { E.X if c => 0, e => fail e }",
+        "fail BAD",
+    ] { if from_low(body)?.is_empty() { std.test.fail_msg("hidden: $body") } }
+}
+
+test "a trace goes through a caught error to where it came from" {
+    let src = "namespace t\nenum E { X, Y }\nfn f() -> u64 fails { E } {\n  try { low(1)? } catch { E.X => 0\n    e => fail e }\n}\nfn low(n: u64) -> u64 fails { E } {\n  if n > 1 { fail E.X }\n  fail E.Y\n}\nfn onlyx() -> u64 fails { E } { fail E.X }\nfn g() -> u64 fails { E } { try { onlyx()? } catch { E.X => 0, e => fail e } }"
+    assert trail(src, "f", "E")? == "  fail e  t.blood:5\n    low(1)  t.blood:4\n      fail E.Y  t.blood:9"
+    assert trail(src, "g", "E")? == ""
+}
+
+test "a chart sends a value to the arms that take what it can be" {
+    assert paths("${FNS}fn x() -> E { .X }\nfn f() -> u64 fails { E, B } { try { fail x() } catch { E.Y => fail B {}, _ => ? } }", "f")? == "fail -E-> E"
+    assert paths("${FNS}fn f() -> u64 fails { E, B } { try { try { e()? } catch { E.X => 0, e => fail e } } catch { E.X => fail B {}, E.Y => 1 } }", "f")? == "e -X-> catch X\ne -E-> catch e\ncatch e -handled-> fail\nfail -Y-> catch Y\ne -ok-> Success\ncatch X -handled-> Success\ncatch Y -handled-> Success"
+}
+
+test "a defer sees the locals of where it is written" {
+    assert paths("${FNS}struct P {}\nstruct Q {}\nfn P.go(p: P) fails { A } {}\nfn Q.go(q: Q) fails { B } {}\nfn f(p: P, q: Q) fails { A, B } { defer p.go()?\n let p = q\n return }", "f")? == "defer -done-> go\ngo -A-> A\ngo -ok-> Success"
+}
+
+test "a trace lists a function again when other variants get through" {
+    let src = "namespace t\nenum E { X, Y }\nfn low(x: bool) -> u64 fails { E } {\n  if x { fail .X }\n  fail E.Y\n}\nfn onlyx() -> u64 fails { E } { fail E.X }\nfn top(x: bool) -> u64 fails { E } {\n  try { onlyx()? + low(x)? } catch { E.X => 0, _ => ? }\n  low(x)?\n}\nfn quiet() -> u64 fails { E } {\n  try { fail E.X } catch { E.X => 0, _ => ? }\n}\nfn maybe(c: bool) -> u64 fails { E } {\n  try { onlyx()? } catch { E.X if c => 0, _ => ? }\n}"
+    assert trail(src, "top", "E")? == "  low(x)  t.blood:9\n    fail E.Y  t.blood:5\n  low(x)  t.blood:10\n    fail .X  t.blood:4\n    fail E.Y  t.blood:5"
+    assert trail(src, "quiet", "E")? == ""
+    assert trail(src, "maybe", "E")? == "  onlyx()  t.blood:16\n    fail E.X  t.blood:7"
+}
+
+test "arguments that don't fit the usage are refused" {
+    for line in ["", "a b c", "a --nope", "a --html --html", "a b --trace", "a b --trace ", "a b --trace --html", "a --trace E", "a b --trace E --html", "a b --trace E --trace F"] {
+        let args: Vec<str> = if line.is_empty() { [] } else { [w.clone() for w in line.split(" ")] }
+        if parse_args(args).is_some() { std.test.fail_msg("accepted: $line") }
+    }
+    let ok = parse_args(["a", "--trace", "std.E", "b"]) ?? fail NotFound {}
+    assert ok.error == "std.E" && std.text.join(ok.words, " ") == "a b" && !ok.html
+}
+
+test "a closure's loop names the function that runs it" {
+    let src = "${FNS}${EACH}fn f() -> u64 fails { A } { each(1) { x => a()? }? }"
+    let f = File { path: "t.blood", src: src.clone(), tree: bsyntax.parse(src)? }
+    let ix = Index {}
+    ix.add_file(f)
+    let calls = [std.text.join(g.calls(), " ") for found in functions(f) if found.name == "t.f" && analyse(f, ix, found) is .Some(g)]
+    assert std.text.join(calls, ",") == "t.each t.a"
+}
+
 test "a page links a chart to the charts of the functions it calls" {
     let f = File { path: "t.blood", src: "${FNS}fn f() -> u64 fails { A, B } { ab()? + gone()? }", tree: bsyntax.parse("${FNS}fn f() -> u64 fails { A, B } { ab()? + gone()? }")? }
     let ix = Index {}
@@ -239,7 +501,7 @@ test "signature files give fields, results and rows" {
     ix.add_sigs("struct p.Box { at: Map<u64, str>, n: p.N, .. }\nfn p.Box.map<T: (A) -> B>(b: Box, f: (T) -> U fails E) -> Vec<U> fails { std.NotFound, E }\n")
     assert ix.fields.get("p.Box.at")? == "Map<u64, str>" && ix.fields.get("p.Box.n")? == "p.N"
     let sig = ix.sigs.get_cloned("p.Box.map") ?? fail NotFound {}
-    assert sig.ret == "Vec<U>" && sig.forwards && std.text.join(sig.row, ",") == "NotFound"
+    assert sig.ret == "Vec<U>" && sig.forwards && std.text.join(sig.row, ",") == "std.NotFound"
 }
 
 test "chart JSON can't close its script element" {
