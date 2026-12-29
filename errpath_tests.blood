@@ -202,6 +202,38 @@ test "a method after ? takes its errors from the functions that can fail" {
     assert paths("${FNS}fn P.go(p: P) -> u64 fails { B } { fail B {} }\nfn Q.go(q: Q) -> u64 { 1 }\nfn f(p: P) -> u64 fails { B } { p.go()? }", "f")? == "go -B-> B\ngo -ok-> Success"
 }
 
+/// The trace of `error` from the function `name` in `src`.
+fn trail(src: str, name: str, error: str) -> str fails { bsyntax.Rejected, NotFound } {
+    let f = File { path: "t.blood", src: src.clone(), tree: bsyntax.parse(src)? }
+    let ix = Index {}
+    ix.add_file(f)
+    for found in functions(f) {
+        if found.name == "t.$name" && analyse(f, ix, found) is .Some(g) { return std.text.join(trace([f], ix, g, error), "\n") }
+    }
+    fail NotFound {}
+}
+
+test "a trace follows an error through calls to each fail" {
+    let src = "namespace t\nfn low(n: u64) fails { A, B } {\n  if n > 1 { fail A {} }\n  fail B {}\n}\nfn mid() fails { A, B } {\n  low(1)?\n}\nfn top() fails { A, B } {\n  defer pure()\n  mid()?\n  low(2)?\n}\nfn pure() {}\nfn safe() fails { B } {\n  try { mid()? } catch { A { .. } => (), _ => ? }\n}"
+    assert trail(src, "top", "A")? == "  mid()  t.blood:11\n    low(1)  t.blood:7\n      fail A {}  t.blood:3\n  low(2)  t.blood:12  (t.low is already listed)"
+    assert trail(src, "safe", "A")? == ""
+    assert trail(src, "safe", "B")? == "  mid()  t.blood:16\n    low(1)  t.blood:7\n      fail B {}  t.blood:4"
+}
+
+test "a trace stops at recursion and at calls it can't open" {
+    let got = trail("namespace t\nfn f() fails { A } {\n  f()?\n  x.unheard()?\n}", "f", "A")?
+    assert got == "  f()  t.blood:3  (t.f is already listed)\n  x.unheard()  t.blood:4  (function not found)"
+}
+
+test "a page links a chart to the charts of the functions it calls" {
+    let f = File { path: "t.blood", src: "${FNS}fn f() -> u64 fails { A, B } { ab()? + gone()? }", tree: bsyntax.parse("${FNS}fn f() -> u64 fails { A, B } { ab()? + gone()? }")? }
+    let ix = Index {}
+    ix.add_file(f)
+    let graphs = [g for found in functions(f) if analyse(f, ix, found) is .Some(g)]
+    let html = page(graphs)
+    assert html.contains("<h2 id=\"t.ab\">t.ab</h2>") && html.contains("<p>Calls <a href=\"#t.ab\">t.ab</a></p>")
+}
+
 test "signature files give fields, results and rows" {
     let ix = Index {}
     ix.add_sigs("struct p.Box { at: Map<u64, str>, n: p.N, .. }\nfn p.Box.map<T: (A) -> B>(b: Box, f: (T) -> U fails E) -> Vec<U> fails { std.NotFound, E }\n")

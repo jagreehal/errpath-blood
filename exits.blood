@@ -39,6 +39,7 @@ fn raise(cx: Cx, mut g: Graph, from: u64, event: str, error: str) {
         // The checker makes the arms cover every error unless a last `_ => ?` passes it on.
         if hit && !g.tries[t].pass_on { return }
     }
+    g.raised.push(Raised { from, error: error.clone() })
     let name = if error == UNKNOWN { own_error(g) } else { error.clone() }
     let outs = unwind(cx, mut g, after(from, if event == UNKNOWN { name.clone() } else { event.clone() }), 0, true, "fail $name")
     g.finish(.Failed, name, outs)

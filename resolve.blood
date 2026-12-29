@@ -1,8 +1,8 @@
 /// Works out types and the functions calls name, from signatures and annotations.
 namespace errpath
 
-/// A call's function. `ret` is its result type, empty when it isn't known.
-struct Callee { label: str, ret: Ty, out: Outcome }
+/// A call's function. `name` is its full name and `ret` its result type, each empty when unknown.
+struct Callee { label: str, name: str = "", ret: Ty, out: Outcome }
 
 fn no_type() -> Ty { Ty { text: "", ns: "" } }
 
@@ -88,9 +88,9 @@ fn callee_of(cx: Cx, g: Graph, id: bsyntax.SurfaceExprId, failing: bool) -> Opti
             if typed.is_some() { return .Some(known(cx, member, typed)) }
             let within: Vec<str> = if g.tries.is_empty() { g.row.clone() } else { [] }
             // Functions that share a name may agree on how they fail and still return different types,
-            // so a guess has no result type.
+            // so a guess has no name or result type.
             let guess = known(cx, member, cx.ix.any_method(member, failing, within))
-            .Some(Callee { ret: no_type(), ..guess })
+            .Some(Callee { name: "", ret: no_type(), ..guess })
         }
         _ => .None
     }
@@ -101,7 +101,7 @@ fn known(cx: Cx, label: str, name: Option<str>) -> Callee {
     let .Some(sig) = cx.ix.sigs.get_cloned(full) else { return Callee { label: label.clone(), ret: no_type(), out: .Unknown } }
     // `Self` is the type the method belongs to.
     let ret = if last_part(base_of(sig.ret)) == "Self" { Ty { text: owner_path(full), ns: "" } } else { Ty { text: sig.ret.clone(), ns: full.clone() } }
-    Callee { label: label.clone(), ret, out: outcome(sig) }
+    Callee { label: label.clone(), name: full.clone(), ret, out: outcome(sig) }
 }
 
 /// What `?` or `??` acts on: a call, or a value holding an Option or Result.

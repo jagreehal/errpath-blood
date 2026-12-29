@@ -1,9 +1,12 @@
-/// `errpath PATH [FUNCTION] [--html]`: the error paths of Blood functions, as Autovisualizer charts.
+/// `errpath PATH [FUNCTION] [--html | --trace ERROR]`: the error paths of Blood functions, as
+/// Autovisualizer charts.
 namespace errpath
 
 const USAGE: str = "usage: errpath PATH                    list the functions that can fail or handle an error
        errpath PATH FUNCTION           its statechart, as XState MachineJSON
        errpath PATH [FUNCTION] --html  a page of charts, drawn by Autovisualizer
+       errpath PATH FUNCTION --trace ERROR
+                                       the calls ERROR comes through, down to each `fail`
 PATH is a .blood file or a folder.
 "
 
@@ -62,16 +65,29 @@ pub fn page(graphs: Vec<Graph>) -> str {
 <script type=\"module\" src=\"$EMBED\"></script>
 <h1>Error paths</h1>
 "
+    let names = [g.name.clone() for g in graphs]
     for g in graphs {
-        out.push("<h2>${escape_html(g.name)}</h2>\n<p>${escape_html(g.at)}</p>\n<auto-visualizer><script type=\"application/json\">\n${g.to_json()}</script></auto-visualizer>\n")
+        let links = ["<a href=\"#${escape_html(c)}\">${escape_html(c)}</a>" for c in g.calls() if c != g.name && names.contains(c)]
+        let calls = if links.is_empty() { "" } else { "<p>Calls ${std.text.join(links, ", ")}</p>\n" }
+        out.push("<h2 id=\"${escape_html(g.name)}\">${escape_html(g.name)}</h2>\n<p>${escape_html(g.at)}</p>\n$calls<auto-visualizer><script type=\"application/json\">\n${g.to_json()}</script></auto-visualizer>\n")
     }
     out
 }
 
 fn run(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } fails { std.sys.IoError } {
-    let html = args.contains("--html")
-    let words = [a.clone() for a in args if !a.starts_with("--")]
-    if words.is_empty() || words.len() > 2 || args.len() != words.len() + (if html { 1 } else { 0 }) {
+    let html = false
+    let error = ""
+    let words: Vec<str> = []
+    let valid = true
+    let i: u64 = 0
+    while i < args.len() {
+        if args[i] == "--html" { html = true }
+        else if args[i] == "--trace" && i + 1 < args.len() { i += 1; error = last_part(args[i]) }
+        else if args[i].starts_with("--") { valid = false }
+        else { words.push(args[i].clone()) }
+        i += 1
+    }
+    if !valid || words.is_empty() || words.len() > 2 || (!error.is_empty() && (html || words.len() != 2)) {
         std.sys.Stdio.eprintln(USAGE)
         return 2
     }
@@ -90,7 +106,8 @@ fn run(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } fa
     // Calls reach outside PATH, so the rest of the project is read for its signatures, where it can be.
     let around: Vec<str> = []
     if project_root(words[0])? is .Some(root) { blood_files(root, mut around) ?? () }
-    for path in around { if load(path) is .Some(f) { ix.add_file(f) } }
+    let project: Vec<File> = []
+    for path in around { if load(path) is .Some(f) { ix.add_file(f); project.push(move f) } }
 
     let files: Vec<File> = []
     let status: u8 = 0
@@ -120,6 +137,17 @@ fn run(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } fa
         std.sys.Stdio.eprintln("errpath: ${words[1]} names several functions; use a full name:")
         for g in graphs { std.sys.Stdio.eprintln("  ${g.name}  ${g.at}") }
         return 1
+    }
+    if !error.is_empty() {
+        for f in move project { files.push(move f) }
+        let lines = trace(files, ix, graphs[0], error)
+        if lines.is_empty() {
+            let errors = graphs[0].errors()
+            std.sys.Stdio.eprintln("errpath: ${graphs[0].name} can't fail with $error. Its errors: ${if errors.is_empty() { "none" } else { std.text.join(errors, ", ") }}")
+            return 1
+        }
+        std.sys.Stdio.write_out("${graphs[0].name}  ${graphs[0].at}\n${std.text.join(lines, "\n")}\n")?
+        return status
     }
     std.sys.Stdio.write_out(graphs[0].to_json())?
     status

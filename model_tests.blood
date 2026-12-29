@@ -157,6 +157,10 @@ test "a chart ends exactly where the function can" (seed: u64, mut t: std.Tape) 
             if seen[i] && g.states[i].kind is .Failed { got = got | (if g.states[i].key == "A" { A } else { B }) }
         }
         std.test.assert_eq(src, got, want)
+        // The errors a trace starts from are the ones the chart ends in.
+        let raised: u64 = 0
+        for r in g.raised { raised = raised | (if r.error == "A" { A } else { B }) }
+        std.test.assert_eq(src, raised, without(want, RET))
     }
 }
 

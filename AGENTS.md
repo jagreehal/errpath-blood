@@ -14,6 +14,7 @@ errpath is a Blood command-line tool. It reads Blood source and prints each func
 | `walk.blood` | Walks a function body and builds its chart |
 | `exits.blood` | Failures, returns and the cleanups they run |
 | `graph.blood` | The chart, and its JSON |
+| `trace.blood` | Follows an error through calls, for `--trace` |
 | `vendor/bsyntax` | The Blood compiler's parser. Update it with `vendor.sh`; edit only `shim.blood` by hand. |
 | `docs` | README images and `index.html`, the examples page that `.github/workflows/pages.yml` publishes |
 

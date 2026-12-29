@@ -21,6 +21,20 @@ fn is_name(s: str) -> bool {
 
 fn text(cx: Cx, id: bsyntax.SurfaceExprId) -> str { text_of(cx.file, cx.file.tree.exprs[id.index()].span) }
 
+fn line_of(f: File, offset: u64) -> u64 {
+    let line: u64 = 1
+    for b in std.bytes.of_str(f.src[0..offset]) { if b == '\n' { line += 1 } }
+    line
+}
+
+/// Adds the step for `id`, which calls the function named `call`.
+fn add_step(cx: Cx, mut g: Graph, key: str, id: bsyntax.SurfaceExprId, call: str, outs: Vec<Out>) -> u64 {
+    let here = g.add(.Step, key, note_of(cx, id), outs)
+    g.states[here].line = line_of(cx.file, cx.file.tree.exprs[id.index()].span.lo.to_u64())
+    g.states[here].call = call.clone()
+    here
+}
+
 /// The rest of a block after `defer action`.
 fn walk_defer(cx: Cx, mut g: Graph, action: bsyntax.SurfaceExprId, body: bsyntax.SurfaceExprId, on_fail: bool, move ins: Vec<Out>) -> Vec<Out> {
     let depth = g.cleanups.len()
@@ -185,7 +199,7 @@ fn walk(cx: Cx, mut g: Graph, id: bsyntax.SurfaceExprId, move ins: Vec<Out>) -> 
             let at = walk(cx, mut g, value, move ins)
             if at.is_empty() { return at }
             let errors = failed_types(cx, g, value)
-            let here = g.add(.Step, "fail", note_of(cx, value), at)
+            let here = add_step(cx, mut g, "fail", value, "", at)
             g.notable += 1
             for e in errors { raise(cx, mut g, here, e, e) }
             []
@@ -205,7 +219,7 @@ fn walk(cx: Cx, mut g: Graph, id: bsyntax.SurfaceExprId, move ins: Vec<Out>) -> 
         .Assert { cond } => {
             let at = walk(cx, mut g, cond, move ins)
             if at.is_empty() { return at }
-            let here = g.add(.Step, "assert", note_of(cx, cond), at)
+            let here = add_step(cx, mut g, "assert", cond, "", at)
             g.finish(.Failed, "trap", after(here, "false"))
             after(here, "true")
         }
@@ -387,7 +401,7 @@ fn walk_propagate(cx: Cx, mut g: Graph, operand: bsyntax.SurfaceExprId, move ins
     let c = operand_of(cx, g, operand, true)
     // The failures are the closure's: already drawn, or there are none.
     if c.out is .Forwards && has_closure(cx, operand) { return at }
-    let here = g.add(.Step, c.label, note_of(cx, operand), at)
+    let here = add_step(cx, mut g, c.label, operand, c.name, at)
     g.notable += 1
     let row: Vec<str> = [UNKNOWN]
     // `?` on None returns None, which no `catch` sees.
@@ -418,6 +432,7 @@ fn walk_default(cx: Cx, mut g: Graph, operand: bsyntax.SurfaceExprId, fallback: 
         return joined(move outs, walk_ways(cx, mut g, "??", note_of(cx, operand), [Way { event: "value", body: .None }, Way { event: "none", body: .Some(fallback) }], move at))
     }
     let here = g.add(.Handled, c.label, note, at)
+    g.states[here].call = c.name.clone()
     g.notable += 1
     let failed: Vec<Out> = [Out { from: here, event: e.clone() } for e in events]
     outs = joined(move outs, after(here, "ok"))
@@ -453,9 +468,8 @@ pub fn analyse(file: File, ix: Index, found: Found) -> Option<Graph> {
     let .Fn { body, fails_row, params, ret, .. } = found.item.kind else { return .None }
     let g = Graph { name: found.name.clone(), ns: found.ns.clone(), row: row_of(file, fails_row), forwards: forwards(file, fails_row), ret: ret_of(file, ret) }
     for p in params { bind(mut g, p.name, Ty { text: text_of(file, file.tree.types[p.ty.index()].span), ns: found.ns.clone() }) }
-    let line: u64 = 1
-    for b in std.bytes.of_str(file.src[0..found.item.head.to_u64()]) { if b == '\n' { line += 1 } }
-    g.at = "${file.path}:$line"
+    g.at = "${file.path}:${line_of(file, found.item.head.to_u64())}"
+    g.path = file.path.clone()
     let outs = walk(Cx { file, ix }, mut g, body, [Out { from: START, event: "" }])
     leave(Cx { file, ix }, mut g, "Success", move outs)
     .Some(g)
