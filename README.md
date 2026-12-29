@@ -20,6 +20,7 @@ blood build errpath.main -o ./errpath
 ./errpath examples                       # list the functions that fail or handle an error
 ./errpath examples shop.place_order      # print one statechart as XState MachineJSON
 ./errpath examples --html > errors.html  # build a page of charts
+./errpath examples shop.place_order --trace PaymentError  # follow an error to each `fail`
 ```
 
 Point it at a `.blood` file or a folder. Open `errors.html` in a browser to step through the charts; the
@@ -99,6 +100,23 @@ pub fn save(path: str, text: str) fails { OpenError, WriteError } {
 ```
 
 ![save: open, a loop for the each_line closure, and blue defer steps before both WriteError and Success](docs/save.png)
+
+### Follow an error into other functions
+
+A chart covers one function. On a page of charts, each chart links to the charts of the functions it
+calls. To follow one error down through those calls, use `--trace`:
+
+```
+$ ./errpath examples shop.place_order_softly --trace PaymentError
+shop.place_order_softly  examples/checkout.blood:41
+  charge(total)  examples/checkout.blood:44
+    fail PaymentError.Declined  examples/checkout.blood:22
+  fail PaymentError.Declined  examples/checkout.blood:45
+```
+
+The first `charge`, on line 43, is missing because the `catch` handles its errors. A trace ends at a
+`fail`, including one that passes on a caught error. It lists each function once, and tells you when it
+has no source for a call or can't tell which function you call.
 
 ## Reading a chart
 

@@ -5,7 +5,9 @@ namespace errpath
 @derive(Eq, Copy)
 pub enum Kind { Step, Branch, Loop, Handled, Cleanup, Failed, Done }
 
-pub struct State { pub key: str, pub kind: Kind, pub note: str }
+/// `line` is where a step is written. `call` is the full name of the function it calls, empty when
+/// errpath can't tell.
+pub struct State { pub key: str, pub kind: Kind, pub note: str, pub line: u64 = 0, pub call: str = "" }
 pub struct Edge { pub from: u64, pub event: str, pub to: u64 }
 /// An edge whose target isn't known yet.
 pub struct Out { from: u64, event: str }
@@ -23,13 +25,18 @@ struct ClosureFrame { returns: Vec<Out>, count: u64, cleanups: u64 }
 struct Cleanup { id: u64, action: bsyntax.SurfaceExprId, on_fail: bool, tries: u64 }
 /// A cleanup already drawn for one way out, so other paths to that way out can share it.
 struct Drawn { id: u64, dest: str, state: u64 }
+/// An error that leaves the function, and the step it comes from.
+struct Raised { from: u64, error: str }
 
 pub struct Graph {
     pub name: str
+    /// Where it is written: the file, and `path:line`.
+    pub path: str = ""
     pub at: str = ""
     pub states: Vec<State> = []
     pub edges: Vec<Edge> = []
     pub first: u64 = 0
+    raised: Vec<Raised> = []
     ns: str
     /// The function's own `fails` row.
     row: Vec<str> = []
@@ -87,6 +94,13 @@ fn Graph.add(mut g: Graph, kind: Kind, key: str, note: str, outs: Vec<Out>) -> u
     g.states.push(State { key: unique, kind, note: note.clone() })
     g.connect(outs, id)
     id
+}
+
+/// The functions its steps call, by full name, in order.
+pub fn Graph.calls(g: Graph) -> Vec<str> {
+    let out: Vec<str> = []
+    for s in g.states { if !s.call.is_empty() && !out.contains(s.call) { out.push(s.call.clone()) } }
+    out
 }
 
 /// Joins `outs` to the one final state for this way out.

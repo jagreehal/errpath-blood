@@ -1,0 +1,54 @@
+/// Follows an error through the functions that pass it on, to where each one raises it.
+namespace errpath
+
+/// Whether `r` is, or may be, an `error`.
+fn may_be(g: Graph, r: Raised, error: str) -> bool {
+    r.error == error || (r.error == UNKNOWN && (g.row.is_empty() || g.row.contains(error)))
+}
+
+/// The errors that leave a function, by name.
+pub fn Graph.errors(g: Graph) -> Vec<str> {
+    let out: Vec<str> = []
+    for r in g.raised { if r.error != UNKNOWN && !out.contains(r.error) { out.push(r.error.clone()) } }
+    if out.is_empty() { g.row.clone() } else { out }
+}
+
+/// The chart of the function with this full name; None when no file has its body.
+fn chart_named(files: Vec<File>, ix: Index, name: str) -> Option<Graph> {
+    for f in files {
+        for found in functions(f) {
+            if found.name == name && analyse(f, ix, found) is .Some(g) { return .Some(g) }
+        }
+    }
+    .None
+}
+
+/// One line for each step of `g` that lets `error` out, each followed by the steps inside the
+/// function it calls. Empty when `g` can't fail with `error`.
+pub fn trace(files: Vec<File>, ix: Index, g: Graph, error: str) -> Vec<str> {
+    let lines: Vec<str> = []
+    let seen: Vec<str> = [g.name.clone()]
+    trace_into(files, ix, g, error, "  ", mut seen, mut lines)
+    lines
+}
+
+fn trace_into(files: Vec<File>, ix: Index, g: Graph, error: str, indent: str, mut seen: Vec<str>, mut lines: Vec<str>) {
+    // A `defer` is drawn on each exit it runs on, so one line of source can be several steps.
+    let here: Vec<str> = []
+    for r in g.raised {
+        if !may_be(g, r, error) { continue }
+        let s = g.states[r.from]
+        // A `fail` is the end of the trail, also when it passes on an error it caught.
+        let raises = s.key == "fail" || s.key.starts_with("fail ")
+        let step = "$indent${if raises { "fail " } else { "" }}${s.note}  ${g.path}:${s.line}"
+        if here.contains(step) { continue }
+        here.push(step.clone())
+        if raises { lines.push(move step); continue }
+        if s.call.is_empty() { lines.push("$step  (function not found)"); continue }
+        if seen.contains(s.call) { lines.push("$step  (${s.call} is already listed)"); continue }
+        let .Some(inner) = chart_named(files, ix, s.call) else { lines.push("$step  (no source for ${s.call})"); continue }
+        seen.push(s.call.clone())
+        lines.push(move step)
+        trace_into(files, ix, inner, error, "$indent  ", mut seen, mut lines)
+    }
+}
