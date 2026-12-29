@@ -10,7 +10,7 @@ const USAGE: str = "usage: errpath PATH                    list the functions th
 PATH is a .blood file or a folder.
 "
 
-const EMBED: str = "https://cdn.jsdelivr.net/npm/autovisualizer@0.11.0/public/embed/embed.js"
+const EMBED: str = "https://cdn.jsdelivr.net/npm/autovisualizer@0.12.0/public/embed/embed.js"
 
 /// The source files at `path`, a file or a folder. Tests and manifests in a folder are left out.
 fn blood_files(path: str, mut out: Vec<str>) needs { std.sys.Fs } fails { std.sys.IoError } {
@@ -69,7 +69,7 @@ pub fn page(graphs: Vec<Graph>) -> str {
     for g in graphs {
         let links = ["<a href=\"#${escape_html(c)}\">${escape_html(c)}</a>" for c in g.calls() if c != g.name && names.contains(c)]
         let calls = if links.is_empty() { "" } else { "<p>Calls ${std.text.join(links, ", ")}</p>\n" }
-        out.push("<h2 id=\"${escape_html(g.name)}\">${escape_html(g.name)}</h2>\n<p>${escape_html(g.at)}</p>\n$calls<auto-visualizer><script type=\"application/json\">\n${g.to_json()}</script></auto-visualizer>\n")
+        out.push("<h2 id=\"${escape_html(g.name)}\">${escape_html(g.name)}</h2>\n<p>${escape_html(g.at)}</p>\n$calls<auto-visualizer size=\"fit\"><script type=\"application/json\">\n${g.to_json()}</script></auto-visualizer>\n")
     }
     out
 }
