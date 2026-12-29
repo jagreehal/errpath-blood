@@ -9,11 +9,11 @@
   h2 { margin: 3rem 0 0; font-size: 1.1rem; overflow-wrap: anywhere }
   p { margin: 0 0 .75rem; opacity: .7 }
 </style>
-<script type="module" src="https://cdn.jsdelivr.net/npm/autovisualizer@0.11.0/public/embed/embed.js"></script>
+<script type="module" src="https://cdn.jsdelivr.net/npm/autovisualizer@0.12.0/public/embed/embed.js"></script>
 <h1>Error paths</h1>
 <h2 id="shop.price">shop.price</h2>
 <p>examples/checkout.blood:12</p>
-<auto-visualizer><script type="application/json">
+<auto-visualizer size="fit"><script type="application/json">
 {
   "id": "shop_price",
   "initial": "if",
@@ -27,7 +27,7 @@
 </script></auto-visualizer>
 <h2 id="shop.validate_coupon">shop.validate_coupon</h2>
 <p>examples/checkout.blood:17</p>
-<auto-visualizer><script type="application/json">
+<auto-visualizer size="fit"><script type="application/json">
 {
   "id": "shop_validate_coupon",
   "initial": "if",
@@ -41,7 +41,7 @@
 </script></auto-visualizer>
 <h2 id="shop.charge">shop.charge</h2>
 <p>examples/checkout.blood:21</p>
-<auto-visualizer><script type="application/json">
+<auto-visualizer size="fit"><script type="application/json">
 {
   "id": "shop_charge",
   "initial": "if",
@@ -55,7 +55,7 @@
 </script></auto-visualizer>
 <h2 id="shop.send_confirmation">shop.send_confirmation</h2>
 <p>examples/checkout.blood:26</p>
-<auto-visualizer><script type="application/json">
+<auto-visualizer size="fit"><script type="application/json">
 {
   "id": "shop_send_confirmation",
   "initial": "if",
@@ -70,7 +70,7 @@
 <h2 id="shop.place_order">shop.place_order</h2>
 <p>examples/checkout.blood:30</p>
 <p>Calls <a href="#shop.price">shop.price</a>, <a href="#shop.validate_coupon">shop.validate_coupon</a>, <a href="#shop.charge">shop.charge</a>, <a href="#shop.send_confirmation">shop.send_confirmation</a></p>
-<auto-visualizer><script type="application/json">
+<auto-visualizer size="fit"><script type="application/json">
 {
   "id": "shop_place_order",
   "initial": "price",
@@ -91,7 +91,7 @@
 <h2 id="shop.place_order_softly">shop.place_order_softly</h2>
 <p>examples/checkout.blood:41</p>
 <p>Calls <a href="#shop.price">shop.price</a>, <a href="#shop.charge">shop.charge</a>, <a href="#shop.send_confirmation">shop.send_confirmation</a></p>
-<auto-visualizer><script type="application/json">
+<auto-visualizer size="fit"><script type="application/json">
 {
   "id": "shop_place_order_softly",
   "initial": "price",
@@ -111,7 +111,7 @@
 </script></auto-visualizer>
 <h2 id="files.open">files.open</h2>
 <p>examples/cleanup.blood:8</p>
-<auto-visualizer><script type="application/json">
+<auto-visualizer size="fit"><script type="application/json">
 {
   "id": "files_open",
   "initial": "if",
@@ -125,7 +125,7 @@
 </script></auto-visualizer>
 <h2 id="files.Handle.write">files.Handle.write</h2>
 <p>examples/cleanup.blood:9</p>
-<auto-visualizer><script type="application/json">
+<auto-visualizer size="fit"><script type="application/json">
 {
   "id": "files_Handle_write",
   "initial": "if",
@@ -139,7 +139,7 @@
 </script></auto-visualizer>
 <h2 id="files.each_line">files.each_line</h2>
 <p>examples/cleanup.blood:11</p>
-<auto-visualizer><script type="application/json">
+<auto-visualizer size="fit"><script type="application/json">
 {
   "id": "files_each_line",
   "initial": "for",
@@ -154,7 +154,7 @@
 <h2 id="files.save">files.save</h2>
 <p>examples/cleanup.blood:13</p>
 <p>Calls <a href="#files.open">files.open</a>, <a href="#files.each_line">files.each_line</a>, <a href="#files.Handle.write">files.Handle.write</a></p>
-<auto-visualizer><script type="application/json">
+<auto-visualizer size="fit"><script type="application/json">
 {
   "id": "files_save",
   "initial": "open",
