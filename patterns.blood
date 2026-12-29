@@ -65,3 +65,9 @@ fn bind_pat(cx: Cx, mut g: Graph, id: bsyntax.SurfacePatId) {
         _ => {}
     }
 }
+
+/// Binds a loop's pattern to an item of `source`.
+fn bind_item(cx: Cx, mut g: Graph, pat: bsyntax.SurfacePatId, source: bsyntax.SurfaceExprId) {
+    let item = item_type(type_of(cx, g, source))
+    if cx.file.tree.pats[pat.index()].kind is .Name { path } { bind(mut g, path, move item) } else { bind_pat(cx, mut g, pat) }
+}

@@ -7,7 +7,7 @@ const USAGE: str = "usage: errpath PATH                    list the functions th
 PATH is a .blood file or a folder.
 "
 
-const EMBED: str = "https://cdn.jsdelivr.net/npm/autovisualizer@0.10.0/public/embed/embed.js"
+const EMBED: str = "https://cdn.jsdelivr.net/npm/autovisualizer@0.11.0/public/embed/embed.js"
 
 /// The source files at `path`, a file or a folder. Tests and manifests in a folder are left out.
 fn blood_files(path: str, mut out: Vec<str>) needs { std.sys.Fs } fails { std.sys.IoError } {

@@ -2,9 +2,11 @@
 
 See where a Blood function can fail, as a statechart you can step through in Autovisualizer.
 
+[Step through the example charts](https://jagreehal.github.io/errpath-blood/), drawn from [`examples`](examples).
+
 ## Install
 
-You need [Blood](https://github.com/anomalyco/blood) 0.0.25.
+You need [Blood](https://github.com/anomalyco/blood) 0.0.26.
 
 ```sh
 git clone https://github.com/jagreehal/errpath-blood.git
@@ -133,11 +135,21 @@ returned `.Err(..)` as Success.
 
 ```sh
 blood check
-blood test             # add --seeds 100 for more random functions
+blood test
+blood test --seeds 100   # the random-function tests, with 100 seeds
+blood lint *.blood
 ```
 
-[`AGENTS.md`](AGENTS.md) maps the source files. `vendor/bsyntax` holds the Blood compiler's parser. To move to a new Blood release, run `./vendor.sh vX.Y.Z` and update `toolchain` in
-`package.blood`.
+[`AGENTS.md`](AGENTS.md) maps the source files. `vendor/bsyntax` holds the Blood compiler's parser.
+
+To move to a new Blood release:
+
+1. Run `./vendor.sh vX.Y.Z`.
+2. Update `toolchain` in `package.blood` and the version under [Install](#install).
+3. Run `blood check`, and copy any compiler definition it can't find into `vendor/bsyntax/shim.blood`.
+
+GitHub publishes the `docs` folder when you push to `main`. To update the example charts, run
+`./errpath examples --html > docs/index.html`.
 
 ## Licence
 

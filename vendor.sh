@@ -1,6 +1,6 @@
 #!/bin/sh
 # Copies the Blood compiler's parser into vendor/, renaming namespace blood to bsyntax.
-# Usage: ./vendor.sh v0.0.25   (shim.blood is hand-written and left alone)
+# Usage: ./vendor.sh v0.0.26   (shim.blood is hand-written and left alone)
 set -eu
 tag=${1:?usage: ./vendor.sh vX.Y.Z}
 here=$(cd "$(dirname "$0")" && pwd)

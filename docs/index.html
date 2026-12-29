@@ -1,0 +1,170 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width">
+<title>Error paths</title>
+<style>
+  :root { color-scheme: light dark }
+  body { font: 16px/1.5 system-ui; max-width: 72rem; margin: 2rem auto; padding: 0 1rem }
+  h2 { margin: 3rem 0 0; font-size: 1.1rem; overflow-wrap: anywhere }
+  p { margin: 0 0 .75rem; opacity: .7 }
+</style>
+<script type="module" src="https://cdn.jsdelivr.net/npm/autovisualizer@0.11.0/public/embed/embed.js"></script>
+<h1>Error paths</h1>
+<h2>shop.price</h2>
+<p>examples/checkout.blood:12</p>
+<auto-visualizer><script type="application/json">
+{
+  "id": "shop_price",
+  "initial": "if",
+  "states": {
+    "if": { "description": "cart.total == 0", "tags": ["shape:diamond"], "on": { "yes": { "target": "fail" }, "no": { "target": "Success" } } },
+    "fail": { "description": "PriceError { total: 0 }", "on": { "PriceError": { "target": "PriceError" } } },
+    "PriceError": { "type": "final", "tags": ["error"] },
+    "Success": { "type": "final" }
+  }
+}
+</script></auto-visualizer>
+<h2>shop.validate_coupon</h2>
+<p>examples/checkout.blood:17</p>
+<auto-visualizer><script type="application/json">
+{
+  "id": "shop_validate_coupon",
+  "initial": "if",
+  "states": {
+    "if": { "description": "cart.coupon != \"SAVE10\"", "tags": ["shape:diamond"], "on": { "yes": { "target": "fail" }, "no": { "target": "Success" } } },
+    "fail": { "description": "CouponError {}", "on": { "CouponError": { "target": "CouponError" } } },
+    "CouponError": { "type": "final", "tags": ["error"] },
+    "Success": { "type": "final" }
+  }
+}
+</script></auto-visualizer>
+<h2>shop.charge</h2>
+<p>examples/checkout.blood:21</p>
+<auto-visualizer><script type="application/json">
+{
+  "id": "shop_charge",
+  "initial": "if",
+  "states": {
+    "if": { "description": "total > 1000", "tags": ["shape:diamond"], "on": { "yes": { "target": "fail" }, "no": { "target": "Success" } } },
+    "fail": { "description": "PaymentError.Declined", "on": { "PaymentError": { "target": "PaymentError" } } },
+    "PaymentError": { "type": "final", "tags": ["error"] },
+    "Success": { "type": "final" }
+  }
+}
+</script></auto-visualizer>
+<h2>shop.send_confirmation</h2>
+<p>examples/checkout.blood:26</p>
+<auto-visualizer><script type="application/json">
+{
+  "id": "shop_send_confirmation",
+  "initial": "if",
+  "states": {
+    "if": { "description": "!cart.email.contains(\"@\")", "tags": ["shape:diamond"], "on": { "yes": { "target": "fail" }, "no": { "target": "Success" } } },
+    "fail": { "description": "EmailError {}", "on": { "EmailError": { "target": "EmailError" } } },
+    "EmailError": { "type": "final", "tags": ["error"] },
+    "Success": { "type": "final" }
+  }
+}
+</script></auto-visualizer>
+<h2>shop.place_order</h2>
+<p>examples/checkout.blood:30</p>
+<auto-visualizer><script type="application/json">
+{
+  "id": "shop_place_order",
+  "initial": "price",
+  "states": {
+    "price": { "description": "price(cart)", "on": { "PriceError": { "target": "PriceError" }, "ok": { "target": "if" } } },
+    "PriceError": { "type": "final", "tags": ["error"] },
+    "if": { "description": "!cart.coupon.is_empty()", "tags": ["shape:diamond"], "on": { "yes": { "target": "validate_coupon" }, "no": { "target": "charge" } } },
+    "validate_coupon": { "description": "validate_coupon(cart)", "on": { "CouponError": { "target": "CouponError" }, "ok": { "target": "charge" } } },
+    "CouponError": { "type": "final", "tags": ["error"] },
+    "charge": { "description": "charge(total)", "on": { "PaymentError": { "target": "PaymentError" }, "ok": { "target": "send_confirmation" } } },
+    "PaymentError": { "type": "final", "tags": ["error"] },
+    "send_confirmation": { "description": "send_confirmation(cart)", "on": { "EmailError": { "target": "EmailError" }, "ok": { "target": "Success" } } },
+    "EmailError": { "type": "final", "tags": ["error"] },
+    "Success": { "type": "final" }
+  }
+}
+</script></auto-visualizer>
+<h2>shop.place_order_softly</h2>
+<p>examples/checkout.blood:41</p>
+<auto-visualizer><script type="application/json">
+{
+  "id": "shop_place_order_softly",
+  "initial": "price",
+  "states": {
+    "price": { "description": "price(cart)", "on": { "PriceError": { "target": "PriceError" }, "ok": { "target": "charge" } } },
+    "PriceError": { "type": "final", "tags": ["error"] },
+    "charge": { "description": "charge(total)", "on": { "Timeout": { "target": "catch Timeout" }, "Declined": { "target": "catch Declined" }, "ok": { "target": "send_confirmation" } } },
+    "catch Timeout": { "description": "charge(total)?", "tags": ["color:orange"], "on": { "handled": { "target": "charge 2" } } },
+    "charge 2": { "description": "charge(total)", "on": { "PaymentError": { "target": "PaymentError" }, "ok": { "target": "send_confirmation" } } },
+    "PaymentError": { "type": "final", "tags": ["error"] },
+    "catch Declined": { "description": "fail PaymentError.Declined", "tags": ["color:orange"], "on": { "handled": { "target": "fail" } } },
+    "fail": { "description": "PaymentError.Declined", "on": { "PaymentError": { "target": "PaymentError" } } },
+    "send_confirmation": { "description": "send_confirmation(cart) ?? ()", "tags": ["color:orange"], "on": { "ok": { "target": "Success" }, "EmailError": { "target": "Success" } } },
+    "Success": { "type": "final" }
+  }
+}
+</script></auto-visualizer>
+<h2>files.open</h2>
+<p>examples/cleanup.blood:8</p>
+<auto-visualizer><script type="application/json">
+{
+  "id": "files_open",
+  "initial": "if",
+  "states": {
+    "if": { "description": "path.is_empty()", "tags": ["shape:diamond"], "on": { "yes": { "target": "fail" }, "no": { "target": "Success" } } },
+    "fail": { "description": "OpenError {}", "on": { "OpenError": { "target": "OpenError" } } },
+    "OpenError": { "type": "final", "tags": ["error"] },
+    "Success": { "type": "final" }
+  }
+}
+</script></auto-visualizer>
+<h2>files.Handle.write</h2>
+<p>examples/cleanup.blood:9</p>
+<auto-visualizer><script type="application/json">
+{
+  "id": "files_Handle_write",
+  "initial": "if",
+  "states": {
+    "if": { "description": "line.is_empty()", "tags": ["shape:diamond"], "on": { "yes": { "target": "fail" }, "no": { "target": "Success" } } },
+    "fail": { "description": "WriteError {}", "on": { "WriteError": { "target": "WriteError" } } },
+    "WriteError": { "type": "final", "tags": ["error"] },
+    "Success": { "type": "final" }
+  }
+}
+</script></auto-visualizer>
+<h2>files.each_line</h2>
+<p>examples/cleanup.blood:11</p>
+<auto-visualizer><script type="application/json">
+{
+  "id": "files_each_line",
+  "initial": "for",
+  "states": {
+    "for": { "description": "line in text.lines()", "tags": ["shape:hexagon"], "on": { "next": { "target": "f" }, "done": { "target": "Success" } } },
+    "f": { "description": "f(line)", "on": { "closure's error": { "target": "closure's error" }, "ok": { "target": "for" } } },
+    "closure's error": { "type": "final", "tags": ["error"] },
+    "Success": { "type": "final" }
+  }
+}
+</script></auto-visualizer>
+<h2>files.save</h2>
+<p>examples/cleanup.blood:13</p>
+<auto-visualizer><script type="application/json">
+{
+  "id": "files_save",
+  "initial": "open",
+  "states": {
+    "open": { "description": "open(path)", "on": { "OpenError": { "target": "OpenError" }, "ok": { "target": "each_line closure" } } },
+    "OpenError": { "type": "final", "tags": ["error"] },
+    "each_line closure": { "description": "{ line => file.write(line)? }", "tags": ["shape:hexagon"], "on": { "runs": { "target": "write" }, "done": { "target": "write 2" } } },
+    "write": { "description": "file.write(line)", "on": { "WriteError": { "target": "defer" }, "ok": { "target": "each_line closure" } } },
+    "defer": { "description": "file.close()", "tags": ["color:slateblue"], "on": { "done": { "target": "WriteError" } } },
+    "WriteError": { "type": "final", "tags": ["error"] },
+    "write 2": { "description": "file.write(\"end\")", "on": { "WriteError": { "target": "defer" }, "ok": { "target": "defer 2" } } },
+    "defer 2": { "description": "file.close()", "tags": ["color:slateblue"], "on": { "done": { "target": "Success" } } },
+    "Success": { "type": "final" }
+  }
+}
+</script></auto-visualizer>
