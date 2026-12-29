@@ -248,8 +248,7 @@ fn walk(cx: Cx, mut g: Graph, id: bsyntax.SurfaceExprId, move ins: Vec<Out>) -> 
             let to = if end is .Some(e) { "..${note_of(cx, e)}" } else { "" }
             let note = "${pat_text(cx, pat)} in ${note_of(cx, start)}$to"
             let locals = g.locals.len()
-            let item = item_type(type_of(cx, g, start))
-            if cx.file.tree.pats[pat.index()].kind is .Name { path } { bind(mut g, path, move item) } else { bind_pat(cx, mut g, pat) }
+            bind_item(cx, mut g, pat, start)
             let outs = walk_loop(cx, mut g, "for", note, .None, body, .Some("done"), move at)
             g.locals.truncate(locals)
             walk_opt(cx, mut g, otherwise, move outs)
@@ -257,7 +256,11 @@ fn walk(cx: Cx, mut g: Graph, id: bsyntax.SurfaceExprId, move ins: Vec<Out>) -> 
         .Comprehension { item, pat, source, end, filter, .. } => {
             let at = walk(cx, mut g, source, move ins)
             at = walk_opt(cx, mut g, end, move at)
-            walk_loop(cx, mut g, "for", "${pat_text(cx, pat)} in ${note_of(cx, source)}", filter, item, .Some("done"), move at)
+            let locals = g.locals.len()
+            bind_item(cx, mut g, pat, source)
+            let outs = walk_loop(cx, mut g, "for", "${pat_text(cx, pat)} in ${note_of(cx, source)}", filter, item, .Some("done"), move at)
+            g.locals.truncate(locals)
+            outs
         }
         .While { cond, body } => {
             let forever = note_of(cx, cond) == "true"

@@ -138,7 +138,7 @@ pub fn Graph.to_json(g: Graph) -> str {
     "{\n  \"id\": ${quote_json(id)},\n  \"initial\": ${quote_json(g.states[g.first].key)},\n  \"states\": {\n${std.text.join(states, ",\n")}\n  }\n}\n"
 }
 
-/// How many calls in the function can fail, and how many errors it handles itself.
+/// How many states of one kind the chart has.
 pub fn Graph.count(g: Graph, kind: Kind) -> u64 {
     let n: u64 = 0
     for s in g.states { if s.kind == kind { n += 1 } }

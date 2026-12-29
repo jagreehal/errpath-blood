@@ -24,9 +24,9 @@ fn raise(cx: Cx, mut g: Graph, from: u64, event: str, error: str) {
             let variants = [n.clone() for n in g.tries[t].catches[a].names if n.starts_with("$error.")]
             let some = error == UNKNOWN || !variants.is_empty()
             if !any && !whole && !some { continue }
-            let label = if any || whole { event.clone() } else { g.tries[t].catches[a].label.clone() }
+            let failed = if any || whole { after(from, event) } else { after(from, g.tries[t].catches[a].label) }
             let depth = g.tries[t].cleanups
-            let outs = unwind(cx, mut g, after(from, label), depth, true, "catch $t $a")
+            let outs = unwind(cx, mut g, move failed, depth, true, "catch $t $a")
             for o in move outs { g.tries[t].catches[a].hits.push(move o) }
             if !g.tries[t].catches[a].errors.contains(error) { g.tries[t].catches[a].errors.push(error.clone()) }
             hit = true
@@ -58,7 +58,7 @@ fn unwind(cx: Cx, mut g: Graph, move outs: Vec<Out>, depth: u64, failing: bool, 
     let held: Vec<Cleanup> = []
     while g.cleanups.len() > depth && !at.is_empty() {
         let c = g.cleanups.pop() ?? break
-        held.push(c.clone())
+        held.push(c)
         if failing || !c.on_fail { at = run_cleanup(cx, mut g, c, failing, dest, move at) }
     }
     while !held.is_empty() { g.cleanups.push(held.pop() ?? break) }

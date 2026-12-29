@@ -118,6 +118,14 @@ test "a receiver's type picks its method" {
     assert paths("${FNS}${types}fn f(ps: Vec<P>) fails { A, B } { for p in ps { p.q.go()? } }", "f")? == "for -next-> go\ngo -B-> B\ngo -ok-> for\nfor -done-> Success"
 }
 
+test "a list comprehension gives its item a type, moved or not" {
+    let types = "struct P {}\nstruct Q {}\nfn P.go(p: P) -> u64 fails { A } { 1 }\nfn Q.go(q: Q) -> u64 fails { B } { 1 }\n"
+    let want = "for -next-> go\ngo -B-> B\ngo -ok-> for\nfor -done-> Success"
+    assert paths("${FNS}${types}fn f(qs: Vec<Q>) -> Vec<u64> fails { A, B } { [q.go()? for q in qs] }", "f")? == want
+    assert paths("${FNS}${types}fn f(qs: Vec<Q>) -> Vec<u64> fails { A, B } { [q.go()? for q in move qs] }", "f")? == want
+    assert paths("${FNS}${types}fn f(p: P, qs: Vec<Q>) -> Vec<u64> fails { A, B } { [p.go()? for p in qs] }", "f")? == want
+}
+
 test "fail names its error from a helper, a variant or what was caught" {
     let errs = "enum Io { Gone }\nfn gone(n: u64) -> Io { .Gone }\n"
     let want = "fail -Io-> Io"
