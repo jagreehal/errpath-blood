@@ -114,9 +114,15 @@ shop.place_order_softly  examples/checkout.blood:41
   fail PaymentError.Declined  examples/checkout.blood:45
 ```
 
-The first `charge`, on line 43, is missing because the `catch` handles its errors. A trace ends at a
-`fail`, including one that passes on a caught error. It lists each function once, and tells you when it
-has no source for a call or can't tell which function you call.
+The first `charge`, on line 43, is missing because the `catch` handles its errors. A trace goes through a
+`fail e` in a `catch` to where `e` came from. It treats a returned `.Err(e)` like a `fail`, and follows a
+`Result` you keep in a local back to the call that gave it. It leaves out enum variants that a `catch`
+takes, and lists a function again only when different variants get through. It tells you when it has no
+source for a call, or can't tell which function you call or where a value came from. When you pass a
+function by name, the trace goes into it from the call to the parameter it came in as.
+
+errpath knows a value's variant when you name it, as in `fail E.X`, `let e = E.X` or a function that returns
+`E.X`. It lists the `fail` when it can't tell, so you may see one that can't happen.
 
 ## Reading a chart
 
@@ -145,6 +151,9 @@ When it can't resolve a call, the label tells you:
 | `none or error` | `??` handles an empty value or an error |
 | `closure's error` | Whatever the caller's closure fails with |
 | `error` | Your function declares no errors to choose from |
+
+Two errors in one chart can share a name, such as `a.E` and `b.E`. The second one shows its full name, with
+slashes: `b/E`.
 
 Charts cover `fails`, `?`, `fail` and `assert`. They leave out bounds checks and overflow, and count a
 returned `.Err(..)` as Success.

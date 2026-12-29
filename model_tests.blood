@@ -2,11 +2,14 @@
 /// answer, so a chart that is well formed but wrong fails here.
 namespace errpath
 
-/// Ways out of a piece of code, as bits: carry on, return, fail with A, fail with B.
+/// Ways out of a piece of code, as bits: carry on, return, fail with A, B, E.X or E.Y.
 const ON: u64 = 1
 const RET: u64 = 2
 const A: u64 = 4
 const B: u64 = 8
+const X: u64 = 16
+const Y: u64 = 32
+const FAILS: u64 = 60
 
 fn has(set: u64, bit: u64) -> bool { set & bit != 0 }
 fn without(set: u64, bit: u64) -> u64 { if has(set, bit) { set - bit } else { set } }
@@ -43,21 +46,23 @@ fn rest(mut t: std.Tape, depth: u64, left: u64, mut src: str) -> u64 {
 }
 
 fn stmt(mut t: std.Tape, depth: u64, mut src: str) -> u64 {
-    match t.pick(if depth == 0 { 6 } else { 16 }) {
+    match t.pick(if depth == 0 { 8 } else { 19 }) {
         0 => { src.push("pure()"); ON }
         1 => { src.push("a()?"); ON | A }
         2 => { src.push("ab()?"); ON | A | B }
         3 => { src.push("let _ = a() ?? 0"); ON }
         4 => { src.push("fail A {}"); A }
         5 => { src.push("return"); RET }
-        6 => {
+        6 => { src.push(["fail (E.X)", "fail made_x()", "let e = E.X\nfail e"][t.pick(3)]); X }
+        7 => { src.push(["fail E.Y", "fail made_y(c)", "try { fail (.Y) } catch { e => fail e }"][t.pick(3)]); Y }
+        8 => {
             src.push("if c ")
             let yes = block(mut t, depth - 1, mut src)
             src.push(" else ")
             yes | block(mut t, depth - 1, mut src)
         }
-        7 => { src.push("if c "); ON | block(mut t, depth - 1, mut src) }
-        8 => {
+        9 => { src.push("if c "); ON | block(mut t, depth - 1, mut src) }
+        10 => {
             src.push("match c { true => ")
             let yes = block(mut t, depth - 1, mut src)
             src.push("\nfalse => ")
@@ -65,15 +70,15 @@ fn stmt(mut t: std.Tape, depth: u64, mut src: str) -> u64 {
             src.push(" }")
             yes | no
         }
-        9 => { src.push("for i in 0..n "); ON | block(mut t, depth - 1, mut src) }
-        10 => {
+        11 => { src.push("for i in 0..n "); ON | block(mut t, depth - 1, mut src) }
+        12 => {
             // Leaves only by `break`, so what follows is reached only when the body carries on.
             src.push("while true {\n")
             let ends = block(mut t, depth - 1, mut src)
             src.push("\nbreak\n}")
             ends
         }
-        11 => {
+        13 => {
             src.push("try ")
             let body = block(mut t, depth - 1, mut src)
             src.push(" catch { A { .. } => ")
@@ -83,26 +88,26 @@ fn stmt(mut t: std.Tape, depth: u64, mut src: str) -> u64 {
             src.push(" }")
             without(without(body, A), B) | (if has(body, A) { on_a } else { 0 }) | (if has(body, B) { on_b } else { 0 })
         }
-        12 => {
+        14 => {
             src.push("each(n) { x => ")
             let ends = block(mut t, depth - 1, mut src)
             src.push(" }?")
             // `return` leaves only the closure.
             ON | without(ends, RET)
         }
-        13 => {
+        15 => {
             src.push("let _ = each(n) { x => ")
-            let ends = block(mut t, depth - 1, mut src)
+            let _ = block(mut t, depth - 1, mut src)
             src.push(" } ?? pure()")
-            ON | without(without(without(ends, RET), A), B)
+            ON
         }
-        14 => {
+        16 => {
             src.push("let _ = try ")
             let ends = block(mut t, depth - 1, mut src)
             // Failing is one more way to carry on.
-            if has(ends, A) || has(ends, B) { without(without(ends, A), B) | ON } else { ends }
+            if ends & FAILS != 0 { (ends & (ON | RET)) | ON } else { ends }
         }
-        _ => {
+        17 => {
             src.push("try ")
             let body = block(mut t, depth - 1, mut src)
             src.push(" catch { A { .. } => ")
@@ -110,22 +115,36 @@ fn stmt(mut t: std.Tape, depth: u64, mut src: str) -> u64 {
             src.push("\n_ => ? }")
             without(body, A) | (if has(body, A) { on_a } else { 0 })
         }
+        _ => {
+            src.push("try ")
+            let body = block(mut t, depth - 1, mut src)
+            src.push(" catch { E.X => ")
+            let on_x = block(mut t, depth - 1, mut src)
+            src.push(if t.pick(2) == 0 { "\n_ => ? }" } else { "\ne => fail e }" })
+            without(body, X) | (if has(body, X) { on_x } else { 0 })
+        }
     }
 }
 
 const HEAD: str = "namespace t
 struct A {}
 struct B {}
+enum E { X, Y }
 fn pure() {}
+fn made_x() -> E { .X }
+fn made_y(c: bool) -> E { if c { return E.Y }
+ .Y }
 fn a() -> u64 fails { A } { fail A {} }
 fn ab() -> u64 fails { A, B } { a()? }
 fn each(n: u64, f: u64 -> () fails E) fails E { f(n)? }
-fn f(c: bool, n: u64) fails { A, B } "
+fn f(c: bool, n: u64) fails { A, B, E } "
 
 fn chart_of(src: str) -> Graph fails { bsyntax.Rejected, NotFound } {
-    let f = File { path: "t.blood", src: src.clone(), tree: bsyntax.parse(src)? }
+    let files: Vec<File> = [File { path: "t.blood", src: src.clone(), tree: bsyntax.parse(src)? }]
+    let f = files[0]
     let ix = Index {}
     ix.add_file(f)
+    ix.learn(files)
     for found in functions(f) {
         if found.name == "t.f" && analyse(f, ix, found) is .Some(g) { return g }
     }
@@ -154,12 +173,13 @@ test "a chart ends exactly where the function can" (seed: u64, mut t: std.Tape) 
         let got: u64 = 0
         for i in 0..g.states.len() {
             if seen[i] && g.states[i].kind is .Done { got = got | RET }
-            if seen[i] && g.states[i].kind is .Failed { got = got | (if g.states[i].key == "A" { A } else { B }) }
+            if seen[i] && g.states[i].kind is .Failed { got = got | (match g.states[i].key { "A" => A, "B" => B, _ => X | Y }) }
         }
-        std.test.assert_eq(src, got, want)
+        // A chart has one exit for E, whichever variant it is.
+        std.test.assert_eq(src, got, if has(want, X) || has(want, Y) { want | X | Y } else { want })
         // The errors a trace starts from are the ones the chart ends in.
         let raised: u64 = 0
-        for r in g.raised { raised = raised | (if r.error == "A" { A } else { B }) }
+        for r in g.raised { raised = raised | (match last_part(r.error) { "A" => A, "B" => B, _ => (if r.variants.contains("t.E.X") { X } else { 0 }) | (if r.variants.contains("t.E.Y") { Y } else { 0 }) }) }
         std.test.assert_eq(src, raised, without(want, RET))
     }
 }

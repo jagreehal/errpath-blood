@@ -1,0 +1,114 @@
+/// What a function returns: the errors a `Result` can hold, and the variants an error can be.
+namespace errpath
+
+/// Records what the function returns through `id`, or marks the parts of `id` it returns.
+fn note_result(cx: Cx, mut g: Graph, id: bsyntax.SurfaceExprId) {
+    match cx.file.tree.exprs[id.index()].kind {
+        .Block { tail, .. } => if tail is .Some(t) { g.tails.push(t) }
+        .Let { body, .. } | .LetPat { body, .. } | .Defer { body, .. } | .Errdefer { body, .. } => g.tails.push(body)
+        .Provide { body, .. } | .Scope { body, .. } | .TailLoop { body, .. } => g.tails.push(body)
+        .If { then_branch, else_branch, .. } => { g.tails.push(then_branch); if else_branch is .Some(e) { g.tails.push(e) } }
+        .Match { arms, .. } => { for a in arms { g.tails.push(a.body) } }
+        .Try { body, arms, .. } => { g.tails.push(body); for a in arms { g.tails.push(a.body) } }
+        .Return { .. } | .Fail { .. } | .Break { .. } | .Recur { .. } | .While { .. } => {}
+        _ => {
+            g.results.push(known_variants(cx, g, id, cx.ix.error_id(cx.ns, g.ret)))
+            if wrapped(cx.ix, cx.ns, g.ret) is .Errors { row } { note_returned(cx, mut g, id, row[0]) }
+        }
+    }
+}
+
+fn note_returned(cx: Cx, mut g: Graph, id: bsyntax.SurfaceExprId, error: str) {
+    let held = match cx.file.tree.exprs[id.index()].kind {
+        // The failures of a block, and of a call's closures, are known once they have been walked.
+        .TryResult { operand } => {
+            g.returned_tries.push(operand)
+            if cx.file.tree.exprs[operand.index()].kind is .Block { .. } { return }
+            held_errors(cx, g, id, error, false)
+        }
+        .Default { operand, fallback } => { g.tails.push(fallback); held_errors(cx, g, operand, error, true) }
+        _ => held_errors(cx, g, id, error, false)
+    }
+    for r in held { g.returned.push(r.clone()) }
+}
+
+/// Where the `Result` that `id` gives may get its `error`. `unwraps`: a `?` or `??` takes the failures
+/// of the call `id`.
+fn held_errors(cx: Cx, g: Graph, id: bsyntax.SurfaceExprId, error: str, unwraps: bool) -> Vec<Raised> {
+    let e = cx.file.tree.exprs[id.index()]
+    let written = State { key: "", kind: .Done, note: note_of(cx, id), line: line_of(cx.file, e.span.lo.to_u64()) }
+    let holds = id
+    match e.kind {
+        .Move { value } => return held_errors(cx, g, value, error, unwraps)
+        .Propagate { operand } => return held_errors(cx, g, operand, error, true)
+        .TryResult { operand } if !(cx.file.tree.exprs[operand.index()].kind is .Block { .. }) => return held_errors(cx, g, operand, error, false)
+        .Call { args, .. } | .DotCall { args, .. } => {
+            let name = if e.kind is .DotCall { member, .. } { member } else { last_part(failed_name(cx, id)) }
+            if name == "Ok" { return [] }
+            if name == "Err" && args.len() == 1 { holds = args[0].value }
+            else if callee_of(cx, g, id, false) is .Some(c) {
+                written.kind = .Step
+                written.call = c.name.clone()
+                written.passed = callbacks_of(cx, g, id)
+                written.unwraps = unwraps
+                let out: Vec<Raised> = [Raised { from: START, error: error.clone(), written: .Some(written.clone()) }]
+                if c.forwards && !unwraps {
+                    for p in passed_failures(cx, g, id) { out.push(Raised { from: START, error: error.clone(), callback: .Some(p.1.clone()), written: .Some(written.clone()) }) }
+                }
+                return out
+            }
+        }
+        _ => {}
+    }
+    [Raised { from: START, error: error.clone(), variants: known_variants(cx, g, holds, error), sources: sources_of(cx, g, holds, error), written: .Some(move written) }]
+}
+
+/// Whether `id` is a `try` on a call with a closure, which can fail in ways `held_errors` doesn't list.
+fn tries_closure(cx: Cx, g: Graph, id: bsyntax.SurfaceExprId) -> bool {
+    let .TryResult { operand } = cx.file.tree.exprs[id.index()].kind else { return false }
+    for c in callbacks_of(cx, g, operand) { if c is .Quiet { return true } }
+    false
+}
+
+/// Where the `error` in a local came from.
+fn sources_of(cx: Cx, g: Graph, id: bsyntax.SurfaceExprId, error: str) -> Vec<Raised> {
+    [r.clone() for r in type_of(cx, g, id).from if r.error == error]
+}
+
+/// Works out which variants each function that builds an error can return. A function may return
+/// what another builds, so this repeats until it learns nothing new.
+pub fn Index.learn(mut ix: Index, files: Vec<File>) {
+    let errors: Set<str> = Set.new()
+    for f in files {
+        for found in functions(f) {
+            if found.item.kind is .Fn { fails_row, .. } | .Sig { fails_row, .. } { for e in row_of(f, fails_row) { let _ = errors.insert(ix.error_id(found.ns, e)) } }
+        }
+    }
+    while true {
+        let built: Map<str, Vec<str>> = Map.new()
+        let unsure: Set<str> = Set.new()
+        for f in files {
+            for found in functions(f) {
+                let .Fn { ret, .. } = found.item.kind else { continue }
+                let error = ix.error_id(found.ns, ret_of(f, ret))
+                if !errors.contains(error) || ix.variants_of(error).is_empty() || ix.built.contains(found.name) { continue }
+                let all = built.get_cloned(found.name) ?? []
+                let results: Vec<Vec<str>> = if analyse(f, ix, found) is .Some(g) && !found.open { g.results.clone() } else { [] }
+                if results.is_empty() { let _ = unsure.insert(found.name.clone()) }
+                for r in results {
+                    if r.is_empty() { let _ = unsure.insert(found.name.clone()) }
+                    for v in r { if !all.contains(v) { all.push(v.clone()) } }
+                }
+                all.sort()
+                built.insert(found.name.clone(), move all)
+            }
+        }
+        let learned = false
+        for name in built.keys() {
+            if unsure.contains(name) { continue }
+            ix.built.insert(name.clone(), built.get_cloned(name) ?? [])
+            learned = true
+        }
+        if !learned { break }
+    }
+}
